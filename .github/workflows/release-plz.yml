@@ -21,11 +21,6 @@ jobs:
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Install build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            libx11-dev libxtst-dev libadwaita-1-dev libgtk-4-dev libdbus-1-dev
       - uses: release-plz/action@v0.5
         with:
           command: release
@@ -51,11 +46,6 @@ jobs:
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Install build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            libx11-dev libxtst-dev libadwaita-1-dev libgtk-4-dev libdbus-1-dev
       - uses: release-plz/action@v0.5
         with:
           command: release-pr

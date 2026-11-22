@@ -1,0 +1,58 @@
+[package]
+name = "cathop"
+description = "Headless clipboard sync daemon for Local Area Networks"
+version.workspace = true
+edition = "2021"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/jondkinney/cathop"
+include = [
+    "src/**/*",
+    "build.rs",
+]
+
+[build-dependencies]
+shadow-rs = "1.2.0"
+
+[dependencies]
+cathop-proto = { workspace = true }
+cathop-clipboard = { workspace = true }
+cathop-ipc = { workspace = true }
+shadow-rs = { version = "1.2.0", features = ["metadata"] }
+
+toml = "0.8"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22.1"
+rand = "0.8.5"
+log = "0.4.20"
+env_logger = "0.11.3"
+tokio = { version = "1.44.2", features = [
+    "io-util",
+    "macros",
+    "net",
+    "rt",
+    "sync",
+    "signal",
+] }
+futures = "0.3.28"
+clap = { version = "4.4.11", features = ["derive"] }
+thiserror = "2.0.0"
+local-channel = "0.1.5"
+webrtc-dtls = { version = "0.12.0", features = ["pem"] }
+webrtc-util = "0.11.0"
+rustls = { version = "0.23.18", default-features = false, features = [
+    "std",
+    "ring",
+] }
+sha2 = "0.10.8"
+if-addrs = "0.13"
+if-watch = { version = "3.2", features = ["tokio"] }
+netdev = "0.43"
+
+slab = "0.4"
+
+[dev-dependencies]
+tempfile = "3"
+
+[features]
+default = []

@@ -1,0 +1,12 @@
+[Unit]
+Description=Cathop clipboard sync
+# clipboard access requires an active desktop session
+After=graphical-session.target
+BindsTo=graphical-session.target
+
+[Service]
+ExecStart=/usr/bin/cathop daemon
+Restart=on-failure
+
+[Install]
+WantedBy=graphical-session.target

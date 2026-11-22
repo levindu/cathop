@@ -1,77 +1,52 @@
-# General Software Architecture
+# Cathop architecture
 
-## Events
+Cathop synchronizes clipboard text between paired peers. The workspace has four crates:
 
-Each instance of mousehop can emit and receive events, where
-an event is either a mouse or keyboard event for now.
+- **`cathop`** — daemon, startup config, peer state, pairing, networking, CLI, and service loop.
+- **`cathop-clipboard`** — platform clipboard monitor/emulation, frontmost-application detection, and suppression checks.
+- **`cathop-ipc`** — the local IPC request/event protocol and Unix/named-pipe transport used by the CLI.
+- **`cathop-proto`** — the DTLS payload codec, event enum, and protocol magic.
 
-The general Architecture is shown in the following flow chart:
-```mermaid
-graph TD
-    A[Wayland Backend] -->|WaylandEvent| D{Input}
-    B[X11 Backend] -->|X11Event| D{Input}
-    C[Windows Backend] -->|WindowsEvent| D{Input}
-    D -->|Abstract Event| E[Emitter]
-    E -->|Udp Event| F[Receiver]
-    F -->|Abstract Event| G{Dispatcher}
-    G -->|Wayland Event| H[Wayland Backend]
-    G -->|X11 Event| I[X11 Backend]
-    G -->|Windows Event| J[Windows Backend]
-```
+## Commands and IPC
 
-### Input
-The input component is responsible for translating inputs from a given backend
-to a standardized format and passing them to the event emitter.
+The CLI exposes exactly six commands: `daemon`, `invite`, `pair HOST:PORT TICKET`, `peers`, `unpair HOST:PORT`, and `status`. Only the daemon binds the DTLS listener; every other command opens a short-lived IPC connection and returns after a single response event. There is no second daemon instance and no daemon prompt.
 
-### Emitter
-The event emitter serializes events and sends them over the network
-to the correct client.
+IPC carries `FrontendRequest` (Sync/Invite/Pair/Peers/Unpair/Status) and `FrontendEvent` (Sync/Invited/PeerAdded/PeerRemoved/Peers/Status/Error). `PeerRuntimeSnapshot` is runtime-only and is never persisted.
 
-### Receiver
-The receiver receives events over the network and deserializes them into
-the standardized event format.
+## Transport and sessions
 
-### Dispatcher
-The dispatcher component takes events from the event receiver and passes them
-to the correct backend corresponding to the type of client.
+Clipboard payloads and control events use DTLS over UDP on one port, normally `4252`.
 
+Each peer has at most one outbound connection and the listener accepts inbound sessions independently. A connection starts with a `Hello` carrying the `CATHOP\0\0` protocol magic; both sides echo it, and a peer that does not present a matching magic is refused. `Ping`/`Pong` events keep sessions alive.
 
-## Requests
+There is exactly one endpoint per peer: the `HOST:PORT` stored in its peer record. There is no mDNS discovery, DNS resolution, address racing, latency probing, or network locking. An endpoint change requires editing `state.json` and restarting, or unpairing and pairing again.
 
-// TODO this currently works differently
+## Pairing
 
-Aside from events, requests can be sent via a simple protocol.
-For this, a simple tcp server is listening on the same port as the udp
-event receiver and accepts requests for connecting to a device or to
-request the keymap of a device.
+`cathop invite` asks the daemon for a one-shot ticket: a 32-byte random token plus the host certificate fingerprint, encoded as opaque base64url. It expires after exactly 10 minutes and is single-use. The daemon prints the complete `cathop pair HOST:PORT TICKET` command.
 
-```mermaid
-sequenceDiagram
-    Alice->>+Bob: Request Connection (secret)
-    Bob-->>-Alice: Ack (Keyboard Layout)
-```
+The joining daemon dials the host, verifies the DTLS certificate fingerprint against the ticket, and sends `PairRequest`. The host checks the token against its pending invites, persists the joining peer under the address the joiner advertises, and replies `PairAccepted` with the joiner's fingerprint. The joiner validates that echo against its own fingerprint, persists the host under the user-entered endpoint, and reports `PeerAdded`.
 
-## Problems
-The general Idea is to have a bidirectional connection by default, meaning
-any connected device can not only receive events but also send events back.
+Pairing is pairwise: a third machine needs an independent invite from each existing machine. `unpair` removes only the local record.
 
-This way when connecting e.g. a PC to a Laptop, either device can be used
-to control the other.
+The wire events are `PairRequest` (tag 32), `PairAccepted` (tag 33), and `PairRejected` (tag 34). Their variable strings are bounded at 1024 bytes and every frame has a canonical length check.
 
-It needs to be ensured, that whenever a device is controlled the controlled
-device does not transmit the events back to the original sender.
-Otherwise events are multiplied and either one of the instances crashes.
+## Clipboard flow
 
-To keep the implementation of input backends simple this needs to be handled
-on the server level.
+1. `ClipboardMonitor` polls the local clipboard and emits `ClipboardEvent::Text`.
+2. Before emission, the monitor checks `clipboard_suppress_apps` against the frontmost application. Suppressed content is not sent.
+3. The service fans a frame out to peers with `clipboard_send` enabled, dialing each exact endpoint lazily.
+4. An accepted inbound peer can deliver `ProtoEvent::Clipboard`. The service applies the text through `ClipboardEmulation`.
+5. The monitor's last-known content is refreshed to avoid echoing the frame back, and the frame is forwarded to other eligible peers once. The originator fingerprint and content hash are kept briefly in a recent-forward cache to stop loops.
 
-## Device State - Active and Inactive
-To solve this problem, each device can be in exactly two states:
+Clipboard frames have a 4 KiB wire limit. There is currently no image or rich-format support.
 
-Either events are sent or received.
+## Identity, state, and configuration
 
-This ensures that
-- a) Events can never result in a feedback loop.
-- b) As soon as a virtual input enters another client, mousehop will stop receiving events,
-which ensures clients can only be controlled directly and not indirectly through other clients.
+Each instance generates or loads `cathop.pem` and identifies peers by the certificate's SHA-256 fingerprint. Incoming DTLS connections are rejected unless their fingerprint belongs to a saved peer or a pending one-shot invite.
 
+`config.toml` is user-owned and startup-only: it accepts only `port` and is never watched or rewritten. `state.json` is daemon-owned, read once at startup, and holds `peers` plus `clipboard_suppress_apps`. Daemon changes are written via a temp file, fsync, and rename. Manual edits require a restart; malformed config or state is fatal. Suppression remains hand-edited in `state.json`.
+
+## Extension notes
+
+Protocol serialization is hand-coded and wire-stable. Do not change field order, event tags, or magic without a deliberate compatibility break and a crate-version bump. Clipboard text is currently UTF-8 only; richer content would require a new event representation and negotiated capability bits.

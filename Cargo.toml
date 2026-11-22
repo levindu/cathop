@@ -1,27 +1,19 @@
 [workspace]
 resolver = "2"
 members = [
-    "input-capture",
-    "input-emulation",
-    "input-event",
-    "mousehop",
-    "mousehop-ipc",
-    "mousehop-cli",
-    "mousehop-gtk",
-    "mousehop-proto",
+    "cathop",
+    "cathop-proto",
+    "cathop-ipc",
+    "cathop-clipboard",
 ]
 
 [workspace.package]
-version = "0.17.1"
+version = "0.18.0"
 
 [workspace.dependencies]
-input-event = { package = "mousehop-input-event", path = "input-event", version = "0.17.1" }
-input-capture = { package = "mousehop-input-capture", path = "input-capture", version = "0.17.1" }
-input-emulation = { package = "mousehop-input-emulation", path = "input-emulation", version = "0.17.1" }
-mousehop-proto = { path = "mousehop-proto", version = "0.17.1" }
-mousehop-ipc = { path = "mousehop-ipc", version = "0.17.1" }
-mousehop-cli = { path = "mousehop-cli", version = "0.17.1" }
-mousehop-gtk = { path = "mousehop-gtk", version = "0.17.1" }
+cathop-proto = { path = "cathop-proto", version = "0.18.0" }
+cathop-clipboard = { path = "cathop-clipboard", version = "0.18.0" }
+cathop-ipc = { path = "cathop-ipc", version = "0.18.0" }
 
 [profile.release]
 codegen-units = 1
