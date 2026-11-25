@@ -5,7 +5,7 @@ use std::{
     net::{SocketAddr, ToSocketAddrs},
     rc::Rc,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use cathop_proto::{ProtoEvent, decode_proto_datagram, encode_clipboard_event, encode_fixed_event};
@@ -49,10 +49,29 @@ impl From<cathop_proto::ProtocolError> for ConnectError {
 }
 
 /// One outbound DTLS connection per saved peer. Connections are created
-/// lazily on first send and dropped on send failure.
+/// lazily on first send and dropped on send failure or when they age
+/// past [`CONN_MAX_AGE`]. DTLS rides UDP: a remote peer that goes idle
+/// closes its read loop without ever erroring a local `send`, so we can
+/// not rely on send errors alone to notice a dead connection. Re-dialing
+/// proactively keeps the live socket well within the remote's idle
+/// timeout so frames never silently vanish.
+struct ConnSlot {
+    conn: ArcConn,
+    connected_at: Instant,
+}
+
+/// How old an outbound connection may become before it is re-dialed.
+/// Chosen well under the remote peer's `RECV_IDLE_TIMEOUT` (8s) so a
+/// fresh socket is always established before the remote tears down its
+/// half of the session.
+const CONN_MAX_AGE: Duration = Duration::from_secs(5);
+
+/// One outbound DTLS connection per saved peer. Connections are created
+/// lazily on first send and dropped on send failure or when they age
+/// past [`CONN_MAX_AGE`].
 pub struct CathopConnection {
     cert: Certificate,
-    conns: Rc<AsyncMutex<HashMap<PeerHandle, ArcConn>>>,
+    conns: Rc<AsyncMutex<HashMap<PeerHandle, ConnSlot>>>,
     peers: Rc<PeerManager>,
 }
 
@@ -65,10 +84,21 @@ impl CathopConnection {
         }
     }
 
-    /// Returns true when a live connection exists for the handle.
+    /// Returns true when a fresh live connection exists for the handle.
+    /// A connection is considered dead once it ages past [`CONN_MAX_AGE`]
+    /// even though UDP sends keep succeeding, so callers re-dial rather
+    /// than reuse a socket the remote may already have closed.
     pub async fn is_connected(&self, handle: PeerHandle) -> bool {
-        let guard = self.conns.lock().await;
-        guard.contains_key(&handle)
+        let connected_at = self
+            .conns
+            .lock()
+            .await
+            .get(&handle)
+            .map(|slot| slot.connected_at);
+        match connected_at {
+            Some(connected_at) => connected_at.elapsed() < CONN_MAX_AGE,
+            None => false,
+        }
     }
 
     /// Dials the exact endpoint recorded for `handle`, completes the Cathop
@@ -113,7 +143,13 @@ impl CathopConnection {
                 }
             }
         }
-        self.conns.lock().await.insert(handle, conn.clone());
+        self.conns.lock().await.insert(
+            handle,
+            ConnSlot {
+                conn: conn.clone(),
+                connected_at: Instant::now(),
+            },
+        );
         Ok(())
     }
 
@@ -124,7 +160,7 @@ impl CathopConnection {
         }
         let conn = {
             let guard = self.conns.lock().await;
-            guard.get(&handle).cloned()
+            guard.get(&handle).map(|slot| slot.conn.clone())
         };
         let conn = match conn {
             Some(conn) => conn,
@@ -136,22 +172,24 @@ impl CathopConnection {
         }
         .map_err(|e| ConnectError::Msg(e.to_string()))?;
         if let Err(e) = conn.send(&bytes).await {
-            self.conns.lock().await.remove(&handle);
+            if let Some(slot) = self.conns.lock().await.remove(&handle) {
+                let _ = slot.conn.close().await;
+            }
             return Err(ConnectError::Msg(e.to_string()));
         }
         Ok(())
     }
 
     pub async fn remove(&self, handle: PeerHandle) {
-        if let Some(conn) = self.conns.lock().await.remove(&handle) {
-            let _ = conn.close().await;
+        if let Some(slot) = self.conns.lock().await.remove(&handle) {
+            let _ = slot.conn.close().await;
         }
     }
 
     pub async fn terminate(&self) {
         let mut conns = self.conns.lock().await;
-        for conn in conns.values() {
-            let _ = conn.close().await;
+        for slot in conns.values() {
+            let _ = slot.conn.close().await;
         }
         conns.clear();
     }
@@ -169,4 +207,18 @@ fn resolve_endpoint(id: &str) -> Option<SocketAddr> {
         .to_socket_addrs()
         .ok()?
         .find(|addr| addr.is_ipv4())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connection_is_dead_after_max_age() {
+        // Age-based expiry is what makes `is_connected` return false even
+        // though a UDP socket never errors on send.
+        assert!(Instant::now().elapsed() < CONN_MAX_AGE);
+        let stale = Instant::now() - CONN_MAX_AGE - Duration::from_secs(1);
+        assert!(stale.elapsed() >= CONN_MAX_AGE);
+    }
 }

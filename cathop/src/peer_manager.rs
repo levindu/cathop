@@ -84,6 +84,25 @@ impl PeerManager {
             .map(|(record, runtime)| (record.clone(), runtime.clone()))
     }
 
+    /// Returns the handle for a saved `fingerprint`, if any.
+    pub fn peer_by_fingerprint(&self, fingerprint: &str) -> Option<PeerHandle> {
+        self.peers()
+            .into_iter()
+            .find(|(_, record, _)| record.fingerprint == fingerprint)
+            .map(|(handle, _, _)| handle)
+    }
+
+    /// Rewrite the stored record (including its endpoint `id`) in place
+    /// for `handle`, keeping the same handle so the slab slot — and the
+    /// connection map keyed by it — stay valid. Used to self-heal a
+    /// peer's endpoint after its IP changes.
+    pub fn set_record(&self, handle: PeerHandle, record: PeerRecord) {
+        let mut slab = self.peers.borrow_mut();
+        if let Some(slot) = slab.get_mut(handle as usize) {
+            slot.0 = record;
+        }
+    }
+
     /// Mark a peer connected and remember the endpoint its live DTLS
     /// session is using.
     pub fn set_runtime(&self, handle: PeerHandle, active_addr: SocketAddr) {

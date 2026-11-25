@@ -81,6 +81,15 @@ fn clipboard_hash(content: &str) -> u64 {
     hasher.finish()
 }
 
+/// The listening port a peer advertised in its `HOST:PORT` record. Used
+/// when self-healing an endpoint after an IP change: the inbound DTLS
+/// source port is ephemeral, so we rewrite the IP but keep this port.
+fn stored_port(id: &str) -> u16 {
+    id.rsplit_once(':')
+        .and_then(|(_, port)| port.parse::<u16>().ok())
+        .unwrap_or(4252)
+}
+
 fn ipc_peer(record: crate::state::PeerRecord) -> PeerRecord {
     PeerRecord {
         id: record.id,
@@ -376,11 +385,56 @@ impl Service {
                 self.handle_clipboard_received(from_fingerprint, content)
                     .await
             }
-            ListenEvent::Accept { fingerprint, .. } | ListenEvent::Rejected { fingerprint } => {
+            ListenEvent::Accept {
+                addr, fingerprint, ..
+            } => self.handle_peer_accept(addr, fingerprint).await,
+            ListenEvent::Rejected { fingerprint } => {
                 log::debug!("peer connection event for {fingerprint}");
             }
             _ => {}
         }
+    }
+
+    /// Self-heal a peer's stored endpoint. When a known, authorized peer
+    /// re-dials us, its DTLS source address is `source_addr` (an ephemeral
+    /// port), while the record keeps the peer's listening port. If the
+    /// source IP differs from the stored endpoint, rewrite the record to
+    /// that IP — keeping the stored port — so outbound fan-out can reach
+    /// the peer again after it changes address.
+    async fn handle_peer_accept(&mut self, source_addr: SocketAddr, fingerprint: String) {
+        log::debug!("peer connection event for {fingerprint} from {source_addr}");
+        if !self.peer_store.is_authorized(&fingerprint) {
+            return;
+        }
+        let Some(handle) = self.peers.peer_by_fingerprint(&fingerprint) else {
+            return;
+        };
+        let Some((record, _)) = self.peers.peer(handle) else {
+            return;
+        };
+        // Keep the listening port the peer advertised at pairing time;
+        // the inbound source port is ephemeral and would be wrong to dial.
+        let new_ip = source_addr.ip();
+        let known_ip = record
+            .id
+            .rsplit_once(':')
+            .and_then(|(host, _)| host.parse::<std::net::IpAddr>().ok());
+        if known_ip == Some(new_ip) {
+            return;
+        }
+        let old_id = record.id.clone();
+        let new_id = format!("{new_ip}:{}", stored_port(&old_id));
+        let mut updated = record.clone();
+        updated.id = new_id.clone();
+        if let Err(e) = self.peer_store.set_peer_id(&fingerprint, new_id.clone()) {
+            log::warn!("failed to update endpoint for peer {old_id}: {e}");
+            return;
+        }
+        self.peers.set_record(handle, updated);
+        // Drop the now-stale outbound connection so the next send re-dials
+        // the peer at its new address.
+        self.connection.remove(handle).await;
+        log::info!("peer {old_id} changed address, updating endpoint to {new_id}");
     }
 
     async fn handle_pair_request(
@@ -445,8 +499,19 @@ impl Service {
             .is_ok()
         {
             self.pending_invites.remove(&token);
+            // Register the peer in the in-memory manager so clipboard
+            // fan-out can reach it. The record is already persisted; a
+            // missing handle here would leave the peer listed in
+            // `peers`/`status` but unreachable for sync.
+            self.peers.add_peer(ipc_peer(record.clone()));
         } else {
+            // Delivery failed: roll back both the persistent record and
+            // any in-memory entry so the peer is fully unpaired.
             let _ = self.peer_store.remove_peer(&peer_id);
+            if let Some(handle) = self.peers.peer_by_id(&peer_id) {
+                self.connection.remove(handle).await;
+                self.peers.remove_peer(handle);
+            }
         }
     }
 

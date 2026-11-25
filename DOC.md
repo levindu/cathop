@@ -19,7 +19,7 @@ Clipboard payloads and control events use DTLS over UDP on one port, normally `4
 
 Each peer has at most one outbound connection and the listener accepts inbound sessions independently. A connection starts with a `Hello` carrying the `CATHOP\0\0` protocol magic; both sides echo it, and a peer that does not present a matching magic is refused. `Ping`/`Pong` events keep sessions alive.
 
-There is exactly one endpoint per peer: the `HOST:PORT` stored in its peer record. There is no mDNS discovery, DNS resolution, address racing, latency probing, or network locking. An endpoint change requires editing `state.json` and restarting, or unpairing and pairing again.
+There is exactly one endpoint per peer: the `HOST:PORT` stored in its peer record. There is no mDNS discovery, DNS resolution, address racing, latency probing, or network locking. There is no mDNS discovery or address racing. The one automatic exception is endpoint self-healing: when an already-paired peer re-dials the host, the host rewrites that peer's stored IP to the inbound source IP (keeping the stored listening port), so outbound fan-out recovers after a peer's address changes without manual intervention. A peer that never redials — e.g. its address changed while it is only receiving — still requires editing `state.json` and restarting, or unpairing and pairing again.
 
 ## Pairing
 

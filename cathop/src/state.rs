@@ -84,6 +84,29 @@ impl PeerStore {
         atomic_write_json(&self.path, &state)
     }
 
+    /// Update a saved peer's endpoint (`id`) in place, matched by its
+    /// stable fingerprint. Used to self-heal after a peer's IP changes:
+    /// the host accepts an inbound DTLS connection from a known
+    /// fingerprint at a new address and rewrites the stored endpoint so
+    /// outbound fan-out can reach it again. Validates the new id before
+    /// mutating; returns true when a peer matched and was rewritten.
+    pub fn set_peer_id(&self, fingerprint: &str, new_id: String) -> Result<bool, StateError> {
+        let mut state = self.state.write().expect("state lock");
+        let Some(peer) = state
+            .peers
+            .iter_mut()
+            .find(|p| p.fingerprint == fingerprint)
+        else {
+            return Ok(false);
+        };
+        let mut candidate = peer.clone();
+        candidate.id = new_id;
+        validate_peer(&candidate)?;
+        peer.id = candidate.id;
+        atomic_write_json(&self.path, &state)?;
+        Ok(true)
+    }
+
     pub fn remove_peer(&self, id: &str) -> Result<bool, StateError> {
         let mut state = self.state.write().expect("state lock");
         let before = state.peers.len();
@@ -207,6 +230,33 @@ mod tests {
             Err(StateError::InvalidPeerId(_))
         ));
         assert!(store.peers().is_empty());
+    }
+
+    #[test]
+    fn set_peer_id_rewrites_endpoint_by_fingerprint() {
+        let dir = TempDir::new().unwrap();
+        let store = PeerStore::load_or_create(dir.path().join("state.json")).unwrap();
+        store.upsert_peer(peer("192.168.1.20:4252", FP_A)).unwrap();
+        // Move the peer to a new IP, keeping the listening port.
+        assert!(store.set_peer_id(FP_A, "10.0.0.5:4252".to_owned()).unwrap());
+        assert!(store.get_peer("192.168.1.20:4252").is_none());
+        let moved = store
+            .peers()
+            .into_iter()
+            .find(|p| p.fingerprint == FP_A)
+            .unwrap();
+        assert_eq!(moved.id, "10.0.0.5:4252");
+        // A new id must stay a valid HOST:PORT.
+        assert!(!store.set_peer_id(FP_A, "no-port".to_owned()).is_ok());
+        // Unknown fingerprint matches nothing.
+        assert!(
+            !store
+                .set_peer_id(
+                    "ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff:ff",
+                    "10.0.0.9:4252".to_owned()
+                )
+                .unwrap()
+        );
     }
 
     #[test]
