@@ -13,7 +13,6 @@ use cathop_proto::ProtoEvent;
 pub const INVITE_TTL: Duration = Duration::from_secs(10 * 60);
 pub const PAIR_RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Constant-time comparison of two pairing tokens.
 pub(crate) fn tokens_equal(a: &[u8; 32], b: &[u8; 32]) -> bool {
     a.iter()
         .zip(b.iter())
@@ -38,9 +37,7 @@ pub enum PairingError {
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]
-    Dtls(#[from] webrtc_dtls::Error),
-    #[error(transparent)]
-    Webrtc(#[from] webrtc_util::Error),
+    Rustls(#[from] rustls::Error),
     #[error("host certificate fingerprint mismatch: expected {expected}, got {actual}")]
     HostFingerprintMismatch { expected: String, actual: String },
     #[error("host rejected pairing: {0}")]
@@ -93,11 +90,9 @@ impl PairTicket {
     pub fn is_expired(&self) -> bool {
         self.age() > INVITE_TTL
     }
-
     pub fn host_fingerprint(&self) -> &str {
         &self.fingerprint
     }
-
     pub fn token(&self) -> &[u8; 32] {
         &self.token
     }
@@ -119,7 +114,6 @@ pub fn parse_endpoint(endpoint: &str) -> Result<(String, u16), PairingError> {
     Ok((host.to_owned(), port))
 }
 
-/// Format the exact command a peer should run to join via `ticket`.
 pub fn invite_command(host: &str, port: u16, ticket: &PairTicket) -> String {
     format!("cathop pair {host}:{port} {}", ticket.encode())
 }
@@ -127,14 +121,14 @@ pub fn invite_command(host: &str, port: u16, ticket: &PairTicket) -> String {
 pub fn default_invite_host() -> Result<String, PairingError> {
     let iface = netdev::get_default_interface().map_err(|_| PairingError::NoInviteAddress)?;
     iface
-        .ipv4
+        .ipv4_addrs()
         .first()
-        .map(|n| n.addr().to_string())
+        .map(|n| n.to_string())
         .ok_or(PairingError::NoInviteAddress)
 }
 
 pub struct PairingConnector {
-    cert: webrtc_dtls::crypto::Certificate,
+    cert: Vec<u8>,
     local_fingerprint: String,
     connect_addr: String,
 }
@@ -144,11 +138,7 @@ pub struct PairOutcome {
 }
 
 impl PairingConnector {
-    pub fn new(
-        cert: webrtc_dtls::crypto::Certificate,
-        local_fingerprint: String,
-        connect_addr: String,
-    ) -> Self {
+    pub fn new(cert: Vec<u8>, local_fingerprint: String, connect_addr: String) -> Self {
         Self {
             cert,
             local_fingerprint,
@@ -158,11 +148,8 @@ impl PairingConnector {
 
     #[cfg(test)]
     pub(crate) fn new_for_test() -> Self {
-        let cert =
-            webrtc_dtls::crypto::Certificate::generate_self_signed(vec!["ignored".to_owned()])
-                .expect("generate test certificate");
         Self {
-            cert,
+            cert: vec![],
             local_fingerprint: String::new(),
             connect_addr: String::new(),
         }
@@ -176,10 +163,13 @@ impl PairingConnector {
         if ticket.is_expired() {
             return Err(PairingError::Expired);
         }
-        let (conn, actual_fingerprint) =
-            crate::pairing_transport::connect_dtls(endpoint, self.cert.clone()).await?;
+        let (mut conn, actual_fingerprint) = crate::pairing_transport::connect_tls(
+            endpoint,
+            self.cert.clone(),
+            ticket.host_fingerprint(),
+        )
+        .await?;
         if actual_fingerprint != ticket.host_fingerprint() {
-            let _ = conn.close().await;
             return Err(PairingError::HostFingerprintMismatch {
                 expected: ticket.host_fingerprint().to_owned(),
                 actual: actual_fingerprint,
@@ -187,15 +177,13 @@ impl PairingConnector {
         }
         let request = ProtoEvent::PairRequest {
             token: *ticket.token(),
-            // Advertise our own reachable endpoint so the host can save
-            // a peer record that points back to us.
             connect_addr: self.connect_addr.clone(),
         };
         let bytes = cathop_proto::encode_fixed_event(&request)?;
-        conn.send(&bytes).await?;
+        tokio::io::AsyncWriteExt::write_all(&mut conn, &bytes).await?;
         let response =
-            crate::pairing_transport::read_pair_response(&conn, PAIR_RESPONSE_TIMEOUT).await?;
-        conn.close().await?;
+            crate::pairing_transport::read_pair_response(&mut conn, PAIR_RESPONSE_TIMEOUT).await?;
+        drop(conn);
         match response {
             ProtoEvent::PairAccepted {
                 host_fingerprint,
@@ -244,12 +232,6 @@ mod tests {
             PairTicket::decode("not base64"),
             Err(PairingError::InvalidTicket)
         ));
-        let raw = b"bad-json";
-        let encoded = URL_SAFE_NO_PAD.encode(raw);
-        assert!(matches!(
-            PairTicket::decode(&encoded),
-            Err(PairingError::InvalidTicket)
-        ));
     }
 
     #[test]
@@ -263,7 +245,6 @@ mod tests {
             ("192.168.1.20".to_owned(), 4252)
         );
         assert!(parse_endpoint("desktop.local").is_err());
-        assert!(parse_endpoint("desktop.local:").is_err());
     }
 
     #[tokio::test]

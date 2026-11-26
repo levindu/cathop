@@ -1,10 +1,10 @@
-//! `cathop firewall` — open the cathop UDP port in the host
+//! `cathop firewall` — open the cathop TCP port in the host
 //! firewall.
 //!
-//! cathop's transport is DTLS over UDP on a single port. Many Linux
+//! cathop's transport is TLS over TCP on a single port. Many Linux
 //! distros ship a default-deny firewall (Ubuntu's `ufw`, Fedora's
 //! `firewalld`, or plain `nftables`), and Windows Firewall blocks
-//! inbound UDP by default — so an *inbound* connection from a peer is
+//! inbound TCP by default — so an *inbound* connection from a peer is
 //! dropped even though outbound works. This subcommand detects the
 //! active firewall and adds (or removes) the matching allow rule.
 //!
@@ -36,7 +36,7 @@ pub fn run(port: u16, remove: bool, dry_run: bool) -> i32 {
         Some(p) => p,
         None => {
             eprintln!(
-                "cathop firewall: no supported firewall detected. Allow UDP port {port} \
+                "cathop firewall: no supported firewall detected. Allow TCP port {port} \
                  inbound manually if your host blocks it."
             );
             return 0;
@@ -44,7 +44,7 @@ pub fn run(port: u16, remove: bool, dry_run: bool) -> i32 {
     };
 
     let verb = if remove { "Removing" } else { "Adding" };
-    println!("{verb} a rule for UDP/{port} via {} ...", plan.backend);
+    println!("{verb} a rule for TCP/{port} via {} ...", plan.backend);
 
     if dry_run || !plan.apply {
         if !plan.apply && !dry_run {
@@ -109,7 +109,7 @@ fn s(v: &str) -> String {
 
 #[cfg(target_os = "linux")]
 fn plan_for_host(port: u16, remove: bool) -> Option<Plan> {
-    let pu = format!("{port}/udp");
+    let pu = format!("{port}/tcp");
     // Prefer the higher-level managers (ufw, firewalld) — they own the
     // ruleset and have stable, idempotent CLIs — before touching
     // nft/iptables directly.
@@ -139,7 +139,7 @@ fn plan_for_host(port: u16, remove: bool) -> Option<Plan> {
                 vec![
                     s("firewall-cmd"),
                     s("--permanent"),
-                    format!("{flag}={port}/udp"),
+                    format!("{flag}={port}/tcp"),
                 ],
                 vec![s("firewall-cmd"), s("--reload")],
             ],
@@ -159,7 +159,7 @@ fn plan_for_host(port: u16, remove: bool) -> Option<Plan> {
                 s("inet"),
                 s("filter"),
                 s("input"),
-                s("udp"),
+                s("tcp"),
                 s("dport"),
                 port.to_string(),
                 s("accept"),
@@ -180,7 +180,7 @@ fn plan_for_host(port: u16, remove: bool) -> Option<Plan> {
                     s(verb),
                     s("INPUT"),
                     s("-p"),
-                    s("udp"),
+                    s("tcp"),
                     s("--dport"),
                     port.to_string(),
                     s("-j"),
@@ -191,7 +191,7 @@ fn plan_for_host(port: u16, remove: bool) -> Option<Plan> {
                     s(verb),
                     s("INPUT"),
                     s("-p"),
-                    s("udp"),
+                    s("tcp"),
                     s("--dport"),
                     port.to_string(),
                     s("-j"),
@@ -208,7 +208,7 @@ fn plan_for_host(port: u16, remove: bool) -> Option<Plan> {
 
 #[cfg(target_os = "windows")]
 fn plan_for_host(port: u16, remove: bool) -> Option<Plan> {
-    let name = format!("Cathop (UDP {port})");
+    let name = format!("Cathop (TCP {port})");
     let commands = if remove {
         vec![vec![
             s("netsh"),
@@ -228,7 +228,7 @@ fn plan_for_host(port: u16, remove: bool) -> Option<Plan> {
             format!("name={name}"),
             s("dir=in"),
             s("action=allow"),
-            s("protocol=UDP"),
+            s("protocol=TCP"),
             format!("localport={port}"),
         ]]
     };
@@ -249,7 +249,7 @@ fn plan_for_host(port: u16, _remove: bool) -> Option<Plan> {
         note: Some(format!(
             "  macOS's application firewall is per-app and off by default; a signed\n  \
              Cathop.app needs no port rule. If you've enabled it, allow the app under\n  \
-             System Settings > Network > Firewall. (UDP port {port}.)"
+             System Settings > Network > Firewall. (TCP port {port}.)"
         )),
     })
 }

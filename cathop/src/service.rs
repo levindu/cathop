@@ -1,7 +1,7 @@
 //! Simplified, peer-based Cathop daemon.
 //!
 //! The daemon owns `state.json`, runs pairwise one-shot invites over the
-//! existing DTLS transport, and fans clipboard frames out to saved peers.
+//! TLS-over-TCP transport, and fans clipboard frames out to saved peers.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -22,7 +22,6 @@ use cathop_proto::{ClipboardEvent, ProtoEvent};
 use futures::StreamExt;
 use thiserror::Error;
 use tokio::signal;
-use webrtc_dtls::crypto::Certificate;
 
 use crate::{
     config::{StartupConfig, StartupConfigError},
@@ -82,7 +81,7 @@ fn clipboard_hash(content: &str) -> u64 {
 }
 
 /// The listening port a peer advertised in its `HOST:PORT` record. Used
-/// when self-healing an endpoint after an IP change: the inbound DTLS
+/// when self-healing an endpoint after an IP change: the inbound TLS
 /// source port is ephemeral, so we rewrite the IP but keep this port.
 fn stored_port(id: &str) -> u16 {
     id.rsplit_once(':')
@@ -128,7 +127,7 @@ struct PendingInvite {
 pub struct Service {
     port: u16,
     fingerprint: String,
-    cert: Certificate,
+    cert: crypto::Certificate,
     peer_store: Arc<PeerStore>,
     peers: Rc<PeerManager>,
     connection: CathopConnection,
@@ -396,7 +395,7 @@ impl Service {
     }
 
     /// Self-heal a peer's stored endpoint. When a known, authorized peer
-    /// re-dials us, its DTLS source address is `source_addr` (an ephemeral
+    /// re-dials us, its TLS source address is `source_addr` (an ephemeral
     /// port), while the record keeps the peer's listening port. If the
     /// source IP differs from the stored endpoint, rewrite the record to
     /// that IP — keeping the stored port — so outbound fan-out can reach

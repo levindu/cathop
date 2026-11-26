@@ -13,9 +13,10 @@ pub const MAX_EVENT_SIZE: usize =
     size_of::<u8>() + size_of::<u32>() + size_of::<u8>() + size_of::<u32>() + 2 * size_of::<f64>();
 
 /// Maximum total clipboard payload size on the wire (originator
-/// fingerprint + content + length prefixes). 4 KiB is conservative
-/// against typical UDP MTU.
-pub const MAX_CLIPBOARD_SIZE: usize = 4 * 1024;
+/// fingerprint + content + length prefixes). Raised to 16 MiB now that
+/// frames travel over a length-prefixed TLS-over-TCP stream rather than
+/// MTU-bound UDP datagrams.
+pub const MAX_CLIPBOARD_SIZE: usize = 16 * 1024 * 1024;
 
 /// Maximum length of any variable string carried by a pairing event.
 pub const MAX_PAIR_STRING_SIZE: usize = 1024;
@@ -98,7 +99,7 @@ pub enum ProtoEvent {
     /// Response to [`ProtoEvent::Ping`], true if the service is alive.
     Pong(bool),
     /// Protocol handshake. Sent by the connect side immediately
-    /// after the DTLS connection authenticates — retransmitted until
+    /// after the TLS connection authenticates — retransmitted until
     /// the peer echoes one back — and mirrored by the listen side.
     /// `magic` must equal [`PROTOCOL_MAGIC`]; a peer that does not
     /// present a valid `Hello` within the handshake window has its
@@ -621,6 +622,58 @@ pub fn decode_clipboard_event(buf: &[u8]) -> Result<ProtoEvent, ProtocolError> {
         from_fingerprint,
         content,
     })
+}
+
+/// Maximum frame payload size on the wire (16 MiB).
+pub const MAX_FRAME_SIZE: usize = 16 * 1024 * 1024;
+
+/// Encode a length-prefixed frame: 4-byte BE length + payload.
+pub fn encode_frame(event: &ProtoEvent) -> Result<Vec<u8>, ProtocolError> {
+    let payload = encode_fixed_event(event)?;
+    let len = payload.len() as u32;
+    let mut buf = Vec::with_capacity(4 + payload.len());
+    buf.extend_from_slice(&len.to_be_bytes());
+    buf.extend_from_slice(&payload);
+    Ok(buf)
+}
+
+/// Read one length-prefixed frame from an async reader.
+pub async fn read_frame<S: tokio::io::AsyncRead + Unpin>(
+    reader: &mut S,
+) -> Result<ProtoEvent, ProtocolError> {
+    use tokio::io::AsyncReadExt;
+    let mut len_buf = [0u8; 4];
+    reader
+        .read_exact(&mut len_buf)
+        .await
+        .map_err(|_| ProtocolError::BufferTooSmall)?;
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len > MAX_FRAME_SIZE {
+        return Err(ProtocolError::ClipboardTooLarge(len));
+    }
+    let mut buf = vec![0u8; len];
+    reader
+        .read_exact(&mut buf)
+        .await
+        .map_err(|_| ProtocolError::BufferTooSmall)?;
+    decode_fixed_event(&buf)
+}
+
+/// Read one length-prefixed frame from a synchronous reader.
+pub fn read_frame_from<R: std::io::Read>(reader: &mut R) -> Result<ProtoEvent, ProtocolError> {
+    let mut len_buf = [0u8; 4];
+    reader
+        .read_exact(&mut len_buf)
+        .map_err(|_| ProtocolError::BufferTooSmall)?;
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len > MAX_FRAME_SIZE {
+        return Err(ProtocolError::ClipboardTooLarge(len));
+    }
+    let mut buf = vec![0u8; len];
+    reader
+        .read_exact(&mut buf)
+        .map_err(|_| ProtocolError::BufferTooSmall)?;
+    decode_fixed_event(&buf)
 }
 
 #[cfg(test)]

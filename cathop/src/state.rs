@@ -86,7 +86,7 @@ impl PeerStore {
 
     /// Update a saved peer's endpoint (`id`) in place, matched by its
     /// stable fingerprint. Used to self-heal after a peer's IP changes:
-    /// the host accepts an inbound DTLS connection from a known
+    /// the host accepts an inbound TLS connection from a known
     /// fingerprint at a new address and rewrites the stored endpoint so
     /// outbound fan-out can reach it again. Validates the new id before
     /// mutating; returns true when a peer matched and was rewritten.

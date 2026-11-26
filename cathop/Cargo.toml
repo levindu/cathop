@@ -38,8 +38,6 @@ futures = "0.3.28"
 clap = { version = "4.4.11", features = ["derive"] }
 thiserror = "2.0.0"
 local-channel = "0.1.5"
-webrtc-dtls = { version = "0.12.0", features = ["pem"] }
-webrtc-util = "0.11.0"
 rustls = { version = "0.23.18", default-features = false, features = [
     "std",
     "ring",
@@ -50,6 +48,11 @@ if-watch = { version = "3.2", features = ["tokio"] }
 netdev = "0.43"
 
 slab = "0.4"
+
+
+tokio-rustls = { version = "0.26", default-features = false }
+rustls-pemfile = "2"
+rcgen = "0.13"
 
 [dev-dependencies]
 tempfile = "3"

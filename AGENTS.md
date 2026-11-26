@@ -9,12 +9,12 @@ Cathop is a headless encrypted clipboard-sync daemon for local networks. It deli
 - `cathop` — daemon, config, networking, peer state, CLI.
 - `cathop-clipboard` — clipboard monitor/emulation and privacy suppression.
 - `cathop-ipc` — local IPC requests/events and frontend-style transport.
-- `cathop-proto` — DTLS payload codec and wire protocol.
+- `cathop-proto` — TLS-over-TCP payload codec and wire protocol.
 
 ## Scope and design
 
 - Keep the product clipboard-only; do not reintroduce input capture or injection.
-- Preserve mutual DTLS authentication and fingerprint authorization.
+- Preserve mutual TLS authentication and fingerprint authorization.
 - Treat protocol tags, field order, and `PROTOCOL_MAGIC` as breaking compatibility boundaries.
 - Prefer module-level OS cfg gates; keep clipboard platform behavior isolated in `cathop-clipboard`.
 - Model async work as streams or async methods on the existing Tokio/local-task service loop.

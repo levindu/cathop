@@ -1,6 +1,6 @@
 //! Peer storage keyed by a stable handle. Every saved peer is active for
 //! clipboard fan-out; connection state is kept separately under
-//! `PeerRuntime` so a peer can appear in `peers`/`status` before its DTLS
+//! `PeerRuntime` so a peer can appear in `peers`/`status` before its TLS
 //! session is live.
 
 use std::{cell::RefCell, net::SocketAddr, rc::Rc};
@@ -12,7 +12,7 @@ use cathop_ipc::PeerRecord;
 pub type PeerHandle = u64;
 
 /// Runtime state for one saved peer. `peers`/`status` render a peer
-/// before its DTLS session is live, so this is kept separate from the
+/// before its TLS session is live, so this is kept separate from the
 /// persistent record.
 #[derive(Debug, Clone, Default)]
 pub struct PeerRuntime {
@@ -103,7 +103,7 @@ impl PeerManager {
         }
     }
 
-    /// Mark a peer connected and remember the endpoint its live DTLS
+    /// Mark a peer connected and remember the endpoint its live TLS
     /// session is using.
     pub fn set_runtime(&self, handle: PeerHandle, active_addr: SocketAddr) {
         let mut slab = self.peers.borrow_mut();

@@ -10,3 +10,4 @@ repository = "https://github.com/jondkinney/cathop"
 num_enum = "0.7.2"
 thiserror = "2.0.0"
 paste = "1.0"
+tokio = { version = "1", features = ["io-util"] }

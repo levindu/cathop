@@ -1,6 +1,6 @@
 # Cathop
 
-Cathop is a small headless daemon that synchronizes clipboard text between trusted machines on a local network. Clipboard transfers are encrypted with DTLS and sent peer-to-peer over UDP—there is no relay or cloud service.
+Cathop is a small headless daemon that synchronizes clipboard text between trusted machines on a local network. Clipboard transfers are encrypted with TLS (rustls) and sent peer-to-peer over TCP—there is no relay or cloud service.
 
 Cathop is a breaking fork of [Mousehop v0.7.1](https://github.com/jondkinney/mousehop). The keyboard and mouse forwarding code has been removed; the wire protocol is incompatible with Mousehop.
 
@@ -8,7 +8,7 @@ Cathop is a breaking fork of [Mousehop v0.7.1](https://github.com/jondkinney/mou
 
 - Clipboard text sync between paired peers on Linux, macOS, and Windows
 - One-shot, 10-minute invites for peer setup
-- Mutual DTLS certificate authentication and fingerprint verification
+- Mutual TLS certificate authentication and fingerprint verification
 - Exact `HOST:PORT` endpoints per peer
 - Per-peer clipboard-send control
 - Clipboard privacy suppression by frontmost application
@@ -69,17 +69,17 @@ There is no mDNS discovery, DNS resolution, latency probing, or config watching.
 
 ## Security
 
-- Clipboard frames travel through DTLS with mutual certificate authentication.
+- Clipboard frames travel through TLS-over-TCP with mutual certificate authentication.
 - Pairing requires a one-shot ticket embedding the host fingerprint; the joining side rejects a host whose certificate differs, and the host rejects an unknown or expired token.
 - Unknown fingerprints cannot connect.
-- Clipboard messages are limited to 4 KiB.
+- Clipboard messages are limited to 16 MiB.
 - Received clipboard text is applied locally and forwarded at most once; a short originator/hash cache prevents rebroadcast loops.
 
 Treat every machine in the sync group as trusted: any paired peer can read what you copy.
 
 ## Firewall
 
-Cathop uses UDP port `4252`. The repository includes a firewalld service definition:
+Cathop uses TCP port `4252`. The repository includes a firewalld service definition:
 
 ```sh
 sudo cp firewall/cathop.xml /etc/firewalld/services/

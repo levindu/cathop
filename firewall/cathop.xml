@@ -4,5 +4,5 @@
 <service>
   <short>Cathop</short>
   <description>encrypted clipboard synchronization over LAN</description>
-  <port port="4252" protocol="udp"/>
+  <port port="4252" protocol="tcp"/>
 </service>
