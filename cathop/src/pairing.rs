@@ -1,16 +1,13 @@
-use std::{
-    net::SocketAddr,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::net::SocketAddr;
+use std::time::Duration;
 
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-pub use crate::state::PairTicket;
 use crate::state::PeerRecord;
 use cathop_proto::ProtoEvent;
 
-pub const INVITE_TTL: Duration = Duration::from_secs(10 * 60);
+pub const INVITE_TTL: Duration = Duration::from_secs(3 * 60);
 pub const PAIR_RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(crate) fn tokens_equal(a: &[u8; 32], b: &[u8; 32]) -> bool {
@@ -22,9 +19,9 @@ pub(crate) fn tokens_equal(a: &[u8; 32], b: &[u8; 32]) -> bool {
 
 #[derive(Debug, Error)]
 pub enum PairingError {
-    #[error("invalid invite ticket")]
-    InvalidTicket,
-    #[error("invite expired")]
+    #[error("invalid pairing code; expected six digits")]
+    InvalidCode,
+    #[error("pairing code expired")]
     Expired,
     #[error("could not determine invite address")]
     NoInviteAddress,
@@ -46,56 +43,42 @@ pub enum PairingError {
     Timeout,
 }
 
-impl PairTicket {
-    pub fn new(fingerprint: String) -> Result<Self, PairingError> {
-        let mut token = [0u8; 32];
-        use rand::RngCore;
-        rand::rngs::OsRng.fill_bytes(&mut token);
-        Ok(Self {
-            version: 1,
-            fingerprint,
-            token,
-            issued_at: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_err(|_| PairingError::Random)?
-                .as_secs(),
-        })
+/// A short, human-typeable pairing credential: exactly six ASCII digits,
+/// including leading zeros.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairCode([u8; 6]);
+
+impl PairCode {
+    pub fn generate() -> Result<Self, PairingError> {
+        use rand::Rng;
+        let n = rand::rngs::OsRng.gen_range(0..1_000_000u32);
+        Ok(Self(format!("{n:06}").into_bytes().try_into().expect("six digits")))
     }
 
-    pub fn encode(&self) -> String {
-        let json = serde_json::to_vec(self).expect("ticket serializes");
-        URL_SAFE_NO_PAD.encode(json)
-    }
-
-    pub fn decode(encoded: &str) -> Result<Self, PairingError> {
-        let json = URL_SAFE_NO_PAD
-            .decode(encoded.trim())
-            .map_err(|_| PairingError::InvalidTicket)?;
-        let ticket: Self =
-            serde_json::from_slice(&json).map_err(|_| PairingError::InvalidTicket)?;
-        if ticket.version != 1 || ticket.fingerprint.is_empty() {
-            return Err(PairingError::InvalidTicket);
+    pub fn parse(s: &str) -> Result<Self, PairingError> {
+        let digits = s.as_bytes();
+        if digits.len() != 6 || !digits.iter().all(u8::is_ascii_digit) {
+            return Err(PairingError::InvalidCode);
         }
-        Ok(ticket)
+        Ok(Self(digits.try_into().expect("length checked")))
     }
 
-    pub fn age(&self) -> Duration {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        Duration::from_secs(now.saturating_sub(self.issued_at))
+    pub fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.0).expect("digits are utf-8")
     }
 
-    pub fn is_expired(&self) -> bool {
-        self.age() > INVITE_TTL
+    /// The 32-byte token sent on the wire. Deriving it from the code keeps
+    /// `ProtoEvent::PairRequest` and all wire tags unchanged.
+    pub fn token(&self) -> [u8; 32] {
+        pair_token(self.as_str())
     }
-    pub fn host_fingerprint(&self) -> &str {
-        &self.fingerprint
-    }
-    pub fn token(&self) -> &[u8; 32] {
-        &self.token
-    }
+}
+
+pub fn pair_token(code: &str) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"cathop-pair-code-v1");
+    hasher.update(code.as_bytes());
+    hasher.finalize().into()
 }
 
 pub fn parse_endpoint(endpoint: &str) -> Result<(String, u16), PairingError> {
@@ -114,8 +97,8 @@ pub fn parse_endpoint(endpoint: &str) -> Result<(String, u16), PairingError> {
     Ok((host.to_owned(), port))
 }
 
-pub fn invite_command(host: &str, port: u16, ticket: &PairTicket) -> String {
-    format!("cathop pair {host}:{port} {}", ticket.encode())
+pub fn invite_command(host: &str, port: u16, code: &PairCode) -> String {
+    format!("cathop pair {host}:{port} {}", code.as_str())
 }
 
 pub fn default_invite_host() -> Result<String, PairingError> {
@@ -158,25 +141,16 @@ impl PairingConnector {
     pub async fn pair(
         &self,
         endpoint: SocketAddr,
-        ticket: &PairTicket,
+        code: &PairCode,
     ) -> Result<PairOutcome, PairingError> {
-        if ticket.is_expired() {
-            return Err(PairingError::Expired);
-        }
-        let (mut conn, actual_fingerprint) = crate::pairing_transport::connect_tls(
-            endpoint,
-            self.cert.clone(),
-            ticket.host_fingerprint(),
-        )
-        .await?;
-        if actual_fingerprint != ticket.host_fingerprint() {
-            return Err(PairingError::HostFingerprintMismatch {
-                expected: ticket.host_fingerprint().to_owned(),
-                actual: actual_fingerprint,
-            });
-        }
+        // Trust-on-first-use: the code is the credential, and the host
+        // certificate we observe here is reported so the user can compare it
+        // with the fingerprint printed by `cathop invite`. Later connections
+        // pin the fingerprint saved in the peer record.
+        let (mut conn, host_fingerprint) =
+            crate::pairing_transport::connect_tls(endpoint, self.cert.clone(), None).await?;
         let request = ProtoEvent::PairRequest {
-            token: *ticket.token(),
+            token: code.token(),
             connect_addr: self.connect_addr.clone(),
         };
         let bytes = cathop_proto::encode_fixed_event(&request)?;
@@ -186,19 +160,19 @@ impl PairingConnector {
         drop(conn);
         match response {
             ProtoEvent::PairAccepted {
-                host_fingerprint,
+                host_fingerprint: echoed_fingerprint,
                 clipboard_send,
             } => {
-                if host_fingerprint != self.local_fingerprint {
+                if echoed_fingerprint != self.local_fingerprint {
                     return Err(PairingError::HostFingerprintMismatch {
                         expected: self.local_fingerprint.clone(),
-                        actual: host_fingerprint,
+                        actual: echoed_fingerprint,
                     });
                 }
                 Ok(PairOutcome {
                     host: PeerRecord {
                         id: endpoint.to_string(),
-                        fingerprint: actual_fingerprint,
+                        fingerprint: host_fingerprint,
                         clipboard_send,
                     },
                 })
@@ -212,26 +186,38 @@ impl PairingConnector {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::PairTicket;
-
-    const FP: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
     #[test]
-    fn ticket_round_trips_and_expires() {
-        let ticket = PairTicket::new(FP.to_owned()).unwrap();
-        let encoded = ticket.encode();
-        let decoded = PairTicket::decode(&encoded).unwrap();
-        assert_eq!(decoded.host_fingerprint(), FP);
-        assert_eq!(decoded.token(), ticket.token());
-        assert!(!decoded.is_expired());
+    fn code_generate_parse_round_trip() {
+        let code = PairCode::generate().unwrap();
+        assert_eq!(PairCode::parse(code.as_str()).unwrap(), code);
+        assert_eq!(code.as_str().len(), 6);
     }
 
     #[test]
-    fn ticket_rejects_bad_base64_or_shape() {
-        assert!(matches!(
-            PairTicket::decode("not base64"),
-            Err(PairingError::InvalidTicket)
-        ));
+    fn code_parse_accepts_leading_zeros_and_rejects_bad_input() {
+        assert_eq!(PairCode::parse("000123").unwrap().as_str(), "000123");
+        for bad in ["12345", "1234567", "12a456", " 12345", "12345\n", ""] {
+            assert!(
+                matches!(PairCode::parse(bad), Err(PairingError::InvalidCode)),
+                "{bad:?} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn token_derivation_is_stable_and_code_specific() {
+        assert_eq!(pair_token("000123"), pair_token("000123"));
+        assert_ne!(pair_token("000123"), pair_token("000124"));
+        assert_eq!(
+            PairCode::parse("000123").unwrap().token(),
+            pair_token("000123")
+        );
+    }
+
+    #[test]
+    fn invite_ttl_is_three_minutes() {
+        assert_eq!(INVITE_TTL, Duration::from_secs(180));
     }
 
     #[test]
@@ -247,18 +233,6 @@ mod tests {
         assert!(parse_endpoint("desktop.local").is_err());
     }
 
-    #[tokio::test]
-    async fn connector_maps_expired_ticket_without_network() {
-        let connector = PairingConnector::new_for_test();
-        let mut ticket = PairTicket::new(FP.to_owned()).unwrap();
-        ticket.issued_at -= 601;
-        let endpoint: SocketAddr = "127.0.0.1:1".parse().unwrap();
-        assert!(matches!(
-            connector.pair(endpoint, &ticket).await,
-            Err(PairingError::Expired)
-        ));
-    }
-
     #[test]
     fn pair_token_comparison_is_exact() {
         let token = [1u8; 32];
@@ -266,12 +240,5 @@ mod tests {
         other[31] = 2;
         assert!(tokens_equal(&token, &token));
         assert!(!tokens_equal(&token, &other));
-    }
-
-    #[test]
-    fn expired_invite_is_not_usable() {
-        let mut ticket = PairTicket::new(FP.to_owned()).unwrap();
-        ticket.issued_at -= 601;
-        assert!(ticket.is_expired());
     }
 }

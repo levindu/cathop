@@ -13,7 +13,7 @@ use crate::pairing::PairingError;
 pub(crate) async fn connect_tls(
     addr: SocketAddr,
     cert: Vec<u8>,
-    expected_fingerprint: &str,
+    expected_fingerprint: Option<&str>,
 ) -> Result<(tokio_rustls::TlsStream<TcpStream>, String), PairingError> {
     let tcp = TcpStream::connect(addr).await?;
     let mut root_store = RootCertStore::empty();
@@ -34,11 +34,13 @@ pub(crate) async fn connect_tls(
         .and_then(|c| c.first())
         .ok_or(PairingError::Timeout)?;
     let fingerprint = crypto::generate_fingerprint(peer_cert.as_ref());
-    if fingerprint != expected_fingerprint {
-        return Err(PairingError::HostFingerprintMismatch {
-            expected: expected_fingerprint.to_string(),
-            actual: fingerprint,
-        });
+    if let Some(expected) = expected_fingerprint {
+        if fingerprint != expected {
+            return Err(PairingError::HostFingerprintMismatch {
+                expected: expected.to_string(),
+                actual: fingerprint,
+            });
+        }
     }
     Ok((tokio_rustls::TlsStream::Client(stream), fingerprint))
 }

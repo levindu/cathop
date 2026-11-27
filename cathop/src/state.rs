@@ -18,15 +18,6 @@ pub enum StateError {
     InvalidFingerprint(String),
 }
 
-/// A one-shot, time-limited pairing invitation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PairTicket {
-    pub version: u8,
-    pub fingerprint: String,
-    pub token: [u8; 32],
-    pub issued_at: u64,
-}
-
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StateFile {
     #[serde(default)]
