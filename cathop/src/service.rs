@@ -530,9 +530,15 @@ impl Service {
                 from_fingerprint: from.clone(),
                 content: content.clone(),
             };
-            if let Err(e) = self.send_to_peer(handle, runtime.active_addr, event).await {
-                log::debug!("clipboard send to {peer_id} failed: {e}");
-            }
+            let connection = self.connection.clone();
+            let peers = self.peers.clone();
+            tokio::task::spawn_local(async move {
+                if let Err(e) =
+                    Self::send_to_peer(connection, peers, handle, runtime.active_addr, event).await
+                {
+                    log::debug!("clipboard send to {peer_id} failed: {e}");
+                }
+            });
         }
     }
 
@@ -564,26 +570,35 @@ impl Service {
                 from_fingerprint: from_fingerprint.clone(),
                 content: content.clone(),
             };
-            if let Err(e) = self.send_to_peer(handle, runtime.active_addr, event).await {
-                log::debug!("clipboard send to {peer_id} failed: {e}");
-            }
+            let connection = self.connection.clone();
+            let peers = self.peers.clone();
+            tokio::task::spawn_local(async move {
+                if let Err(e) =
+                    Self::send_to_peer(connection, peers, handle, runtime.active_addr, event).await
+                {
+                    log::debug!("clipboard send to {peer_id} failed: {e}");
+                }
+            });
         }
     }
 
+    /// Sends on owned, `Rc`-backed state so the future can be spawned on the
+    /// daemon's `LocalSet` without borrowing the service loop.
     async fn send_to_peer(
-        &mut self,
+        connection: CathopConnection,
+        peers: Rc<PeerManager>,
         handle: PeerHandle,
         addr: Option<SocketAddr>,
         event: ProtoEvent,
     ) -> Result<(), String> {
-        self.connection
+        connection
             .send(handle, event)
             .await
             .map_err(|e| e.to_string())?;
         // Record which endpoint actually carried the frame so later
         // fan-out prefers it over a name that may resolve differently.
         if let Some(addr) = addr {
-            self.peers.set_runtime(handle, addr);
+            peers.set_runtime(handle, addr);
         }
         Ok(())
     }

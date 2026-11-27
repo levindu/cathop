@@ -36,6 +36,7 @@ impl From<cathop_proto::ProtocolError> for ConnectError {
     }
 }
 
+#[derive(Clone)]
 pub struct CathopConnection {
     cert: Vec<u8>,
     conns: Rc<tokio::sync::Mutex<HashMap<PeerHandle, Session>>>,
@@ -62,9 +63,14 @@ impl CathopConnection {
             .ok_or(ConnectError::UnknownPeer(handle))?;
         let endpoint = resolve_endpoint(&record.id)
             .ok_or_else(|| ConnectError::InvalidPeerId(record.id.clone()))?;
-        let (mut conn, actual_fingerprint) =
-            pairing_transport::connect_tls(endpoint, self.cert.clone(), &record.fingerprint)
-                .await?;
+        let connect =
+            pairing_transport::connect_tls(endpoint, self.cert.clone(), &record.fingerprint);
+        let deadline = tokio::time::sleep(std::time::Duration::from_secs(2));
+        tokio::pin!(deadline);
+        let (mut conn, actual_fingerprint) = tokio::select! {
+            _ = &mut deadline => return Err(ConnectError::Msg(String::from("connection timed out"))),
+            r = connect => r?,
+        };
         if actual_fingerprint != record.fingerprint {
             return Err(ConnectError::Pairing(
                 PairingError::HostFingerprintMismatch {
