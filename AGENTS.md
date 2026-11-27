@@ -1,5 +1,11 @@
 # Cathop Agent Instructions
 
+The agent workflow for this repository is documented in [AGENT_WORKFLOW.md](AGENT_WORKFLOW.md).
+Read and follow that file before planning or changing implementation work.
+The product spec and behavior scenarios live in [PRD.md](PRD.md) and [BDD.md](BDD.md).
+
+---
+
 ## Overview
 
 Cathop is a headless encrypted clipboard-sync daemon for local networks. It deliberately has no GTK frontend and no keyboard/mouse capture or emulation.
