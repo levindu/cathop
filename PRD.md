@@ -4,9 +4,9 @@
 
 `cathop` is a headless encrypted clipboard-sync daemon for trusted machines on a
 local network. It synchronizes clipboard text peer-to-peer over a single
-TLS-over-TCP port, with mutual certificate authentication and one-shot invite
-tickets. There is no relay, no cloud service, and no GTK frontend, keyboard, or
-mouse capture or emulation.
+TLS-over-TCP port, with mutual certificate authentication and one-shot,
+three-minute six-digit pairing codes. There is no relay, no cloud service, and
+no GTK frontend, keyboard, or mouse capture or emulation.
 
 Cathop is a breaking fork of Mousehop that keeps only clipboard sync. The wire
 protocol is incompatible with Mousehop.
@@ -15,7 +15,7 @@ protocol is incompatible with Mousehop.
 
 - Synchronize clipboard text between paired peers on Linux, macOS, and Windows.
 - Authenticate peers with mutual TLS certificates and fingerprint checks.
-- Establish pairing with one-shot, time-limited invite tickets.
+- Establish pairing with one-shot, three-minute six-digit codes.
 - Give each peer one exact `HOST:PORT` endpoint.
 - Let the user enable or disable clipboard-send per peer.
 - Suppress clipboard sync by the frontmost application.
@@ -26,7 +26,8 @@ protocol is incompatible with Mousehop.
 
 - No keyboard or mouse forwarding, capture, or emulation.
 - No GTK, GUI, tray, or frontend application.
-- No mDNS discovery, DNS resolution, address racing, or latency probing.
+- No mDNS discovery, DNS resolution, address racing, latency probing, or
+  network locking.
 - No relay or cloud service; transport is strictly peer-to-peer.
 - No image or rich-format clipboard content; clipboard is UTF-8 text only.
 - No image, file, or command sync.
@@ -43,8 +44,9 @@ protocol is incompatible with Mousehop.
   fan-out.
 - **Fingerprint**: The SHA-256 of a peer's leaf certificate, colon-separated
   hex. It is the stable identity used for authentication and authorization.
-- **Invite ticket**: A one-shot, 10-minute-lived token that embeds the host
-  fingerprint, encoded as opaque base64url. It authorizes exactly one join.
+- **Pairing code**: A one-shot, three-minute-lived six-digit code. The daemon
+  derives the 32-byte wire token from the code; the code authorizes exactly one
+  join.
 - **Pairing**: The mutual, one-time process that adds a peer record to both
   the host and the joining side.
 - **Clipboard frame**: A `ProtoEvent::Clipboard` carrying the originator
@@ -97,15 +99,16 @@ Fails if another daemon already holds the IPC socket.
 
 ### `cathop invite`
 
-Asks the daemon for a one-shot ticket and prints the complete
-`cathop pair HOST:PORT TICKET` command. The ticket expires after exactly 10
-minutes and is single-use.
+Asks the daemon for a one-shot six-digit code and prints the complete
+`cathop pair HOST:PORT CODE` command plus the host fingerprint. The code expires
+after three minutes and is single-use.
 
-### `cathop pair HOST:PORT TICKET`
+### `cathop pair HOST:PORT CODE`
 
-Dial the host, verify the TLS certificate fingerprint against the ticket, send
-the pair request, and persist the host peer under the user-entered endpoint.
-Requires a running daemon.
+Dial the host, send the code as a derived 32-byte token, and persist the host
+peer under the user-entered endpoint with the fingerprint observed from the TLS
+handshake. The fingerprint is printed so the user can compare it with the host's
+`invite` output. Requires a running daemon.
 
 ### `cathop peers`
 
@@ -126,18 +129,21 @@ listening TCP port. Requires elevation where the backend needs it. `--dry-run`
 prints the commands without running them.
 
 Every command except `daemon` and `firewall` requires a running daemon and
-talks to it over local IPC.
+talks to it over local IPC. Only the daemon binds the TLS listener; every other
+command opens a short-lived IPC connection and returns after a single response
+event. There is no second daemon instance and no daemon prompt.
 
 ## 8. Transport and Session Rules
 
-- Clipboard payloads and control events use TLS over TCP on one port.
+- Clipboard payloads and control events use TLS over TCP on one port, normally
+  `4252`.
 - Each peer has at most one outbound connection; the listener accepts inbound
   sessions independently.
 - A connection starts with a `Hello` carrying the `CATHOP\0\0` protocol magic.
   Both sides echo it; a peer that does not present matching magic is refused.
 - `Ping`/`Pong` events keep sessions alive.
-- There is exactly one endpoint per peer. No mDNS, DNS, address racing, or
-  latency probing.
+- There is exactly one endpoint per peer. No mDNS, DNS, address racing, latency
+  probing, or network locking.
 - Endpoint self-healing: when an already-paired peer re-dials the host, the
   host rewrites that peer's stored IP to the inbound source IP, keeping the
   stored listening port, so outbound fan-out recovers after an address change.
@@ -146,21 +152,30 @@ talks to it over local IPC.
 
 ## 9. Pairing Rules
 
-- `cathop invite` returns a 32-byte random token plus the host certificate
-  fingerprint, encoded as opaque base64url.
-- The ticket expires after exactly 10 minutes and is single-use.
-- The joining side dials the host and verifies the TLS certificate fingerprint
-  against the ticket before sending `PairRequest`.
+- `cathop invite` returns a six-digit code (leading zeros preserved) that
+  expires after three minutes and is single-use.
+- The 32-byte wire token is derived from the code with SHA-256 and a domain
+  separator, so the `PairRequest` wire format and event tags are unchanged.
+- The joining side dials `HOST:PORT`, accepts the host certificate presented
+  there (trust on first use), and records the observed fingerprint. The code is
+  the credential, not the fingerprint.
 - The host checks the token against its pending invites, persists the joining
   peer, and replies `PairAccepted` with the joiner's fingerprint.
 - The joiner validates the echo against its own fingerprint, persists the host
-  under the user-entered endpoint, and reports `PeerAdded`.
+  under the user-entered endpoint, and reports `PeerAdded` with the observed
+  host fingerprint so the user can compare it with the host's `invite` output.
+- Five bad attempts lock an invite for 60 seconds; expired invites are pruned
+  at the three-minute boundary. A new invite resets the counter.
+- Trust on first use means a first-time machine-in-the-middle could go
+  unnoticed; users should compare the printed fingerprints. Subsequent
+  connections pin the saved fingerprint, so later MITM attempts are rejected.
 - Pairing is pairwise: a third machine needs an independent invite from each
   existing machine.
 - Unknown fingerprints cannot connect. An incoming TLS connection is rejected
   unless its fingerprint belongs to a saved peer or a pending one-shot invite.
 - Wire events: `PairRequest` (tag 32), `PairAccepted` (tag 33),
-  `PairRejected` (tag 34). Their variable strings are bounded at 1024 bytes.
+  `PairRejected` (tag 34). Their variable strings are bounded at 1024 bytes and
+  every frame has a canonical length check.
 
 ## 10. Clipboard Rules
 
@@ -181,6 +196,8 @@ talks to it over local IPC.
 
 - IPC carries `FrontendRequest` (Sync/Invite/Pair/Peers/Unpair/Status) and
   `FrontendEvent` (Sync/Invited/PeerAdded/PeerRemoved/Peers/Status/Error).
+  `Invited` carries the full command, the six-digit code, the host fingerprint,
+  and the time to live.
 - The daemon broadcasts events to every connected client; the CLI ignores
   events that answer a different request and errors always answer the in-flight
   request.
@@ -207,6 +224,8 @@ behavior isolated in `cathop-clipboard`.
 Protocol serialization is hand-coded and wire-stable. Protocol tags, field
 order, and `PROTOCOL_MAGIC` are breaking compatibility boundaries: do not
 change them without a deliberate compatibility break and a crate-version bump.
+Clipboard text is currently UTF-8 only; richer content would require a new
+event representation and negotiated capability bits.
 
 ## 13. State Files
 
@@ -224,7 +243,8 @@ Unit tests:
 - `config.toml` parsing, default port, and unknown-field rejection.
 - `state.json` peer round-trip, atomic replacement, id/fingerprint validation,
   and endpoint rewrite by fingerprint.
-- Pair ticket encode/decode, expiry, and invite command shape.
+- Pairing code parsing (six digits, leading zeros), token derivation,
+  three-minute TTL, invite command shape, and bad-attempt lockout.
 - Protocol codec round-trips: clipboard frames, pairing events, fixed events.
 - CLI command parsing and event-to-command routing.
 - Suppression matching by app identity.

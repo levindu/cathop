@@ -7,7 +7,7 @@ Cathop is a breaking fork of [Mousehop v0.7.1](https://github.com/jondkinney/mou
 ## Features
 
 - Clipboard text sync between paired peers on Linux, macOS, and Windows
-- One-shot, 10-minute invites for peer setup
+- One-shot, three-minute six-digit codes for peer setup
 - Mutual TLS certificate authentication and fingerprint verification
 - Exact `HOST:PORT` endpoints per peer
 - Per-peer clipboard-send control
@@ -35,20 +35,23 @@ Create an invite on the host:
 cathop invite
 ```
 
-Copy and run the printed command on the peer:
+Type the printed command on the peer:
 
 ```sh
-cathop pair 192.168.1.20:4252 <opaque-ticket>
+cathop pair 192.168.1.20:4252 123456
 ```
 
-Invites expire after 10 minutes and are single-use. Repeat pairwise for every machine. `cathop peers`, `cathop unpair HOST:PORT`, and `cathop status` manage local state.
+The six-digit code expires after three minutes and is single-use. Compare the
+host fingerprint printed by `cathop invite` with the one `cathop pair` reports.
+Repeat pairwise for every machine. `cathop peers`, `cathop unpair HOST:PORT`,
+and `cathop status` manage local state.
 
 ## Commands
 
 ```sh
 cathop daemon                     # run the daemon (default with no subcommand)
 cathop invite                     # print a one-shot pairing command
-cathop pair HOST:PORT TICKET      # pair with an inviting host
+cathop pair HOST:PORT CODE       # pair with an inviting host
 cathop peers                      # list saved peers
 cathop unpair HOST:PORT           # remove a peer from this machine only
 cathop status                     # show daemon and peer status
@@ -70,7 +73,8 @@ There is no mDNS discovery, DNS resolution, latency probing, or config watching.
 ## Security
 
 - Clipboard frames travel through TLS-over-TCP with mutual certificate authentication.
-- Pairing requires a one-shot ticket embedding the host fingerprint; the joining side rejects a host whose certificate differs, and the host rejects an unknown or expired token.
+- Pairing uses a one-shot six-digit code valid for three minutes; five bad attempts lock it for 60 seconds.
+- The joining side trusts the host certificate on first use and prints its fingerprint for comparison; later connections pin the saved fingerprint.
 - Unknown fingerprints cannot connect.
 - Clipboard messages are limited to 16 MiB.
 - Received clipboard text is applied locally and forwarded at most once; a short originator/hash cache prevents rebroadcast loops.
@@ -106,4 +110,4 @@ cargo fmt
 cargo clippy --workspace --all-targets --all-features
 ```
 
-See [`DOC.md`](DOC.md) for architecture details.
+See [`PRD.md`](PRD.md) for product requirements and technical design.

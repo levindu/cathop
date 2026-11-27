@@ -40,4 +40,4 @@ Run commands from the repository root.
 
 - Add unit tests for codecs and pure helpers; integration tests live under `cathop/tests`.
 - Test platform clipboard behavior manually on the target OS when practical.
-- Update `README.md` and `DOC.md` for public commands, configuration, protocol, or platform-support changes.
+- Update `README.md` and `PRD.md` for public commands, configuration, protocol, or platform-support changes.
