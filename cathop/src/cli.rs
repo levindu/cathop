@@ -36,10 +36,10 @@ pub struct Cli {
 pub enum TopCommand {
     /// Run the clipboard daemon (default)
     Daemon,
-    /// Print a one-shot peer invite command
+    /// Print a one-shot six-digit pairing code
     Invite,
-    /// Pair with a host using an invite ticket
-    Pair { endpoint: String, ticket: String },
+    /// Pair with a host using a six-digit code
+    Pair { endpoint: String, code: String },
     /// List saved peers
     Peers,
     /// Remove a local peer
@@ -74,9 +74,9 @@ async fn execute(command: TopCommand, config_override: Option<PathBuf>) -> Resul
     let (mut rx, mut tx) = connect_async(Some(Duration::from_secs(2))).await?;
     let request = match &command {
         TopCommand::Invite => FrontendRequest::Invite,
-        TopCommand::Pair { endpoint, ticket } => FrontendRequest::Pair {
+        TopCommand::Pair { endpoint, code } => FrontendRequest::Pair {
             endpoint: endpoint.clone(),
-            ticket: ticket.clone(),
+            code: code.clone(),
         },
         TopCommand::Peers => FrontendRequest::Peers,
         TopCommand::Unpair { id } => FrontendRequest::Unpair { id: id.clone() },
@@ -126,12 +126,21 @@ fn respond(command: &TopCommand, event: FrontendEvent) -> Option<Result<(), CliE
 
 fn print_event(event: FrontendEvent) -> Result<(), CliError> {
     match event {
-        FrontendEvent::Invited { command, .. } => {
+        FrontendEvent::Invited {
+            command,
+            code,
+            host_fingerprint,
+            expires_in_secs,
+        } => {
             println!("{command}");
+            println!(
+                "code {code} expires in {} minutes; host fingerprint {host_fingerprint}",
+                expires_in_secs / 60
+            );
             Ok(())
         }
         FrontendEvent::PeerAdded { peer } => {
-            println!("paired {}", peer.id);
+            println!("paired {} (host fingerprint {})", peer.id, peer.fingerprint);
             Ok(())
         }
         FrontendEvent::PeerRemoved { id } => {
@@ -185,10 +194,10 @@ mod tests {
             TopCommand::Invite
         );
         assert_eq!(
-            TopCommand::parse_from(&["cathop", "pair", "desktop:4252", "TICKET"]).unwrap(),
+            TopCommand::parse_from(&["cathop", "pair", "desktop:4252", "000123"]).unwrap(),
             TopCommand::Pair {
                 endpoint: "desktop:4252".into(),
-                ticket: "TICKET".into()
+                code: "000123".into()
             }
         );
         assert_eq!(

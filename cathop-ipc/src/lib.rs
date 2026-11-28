@@ -148,6 +148,8 @@ pub enum FrontendEvent {
     Sync(PeerSnapshot),
     Invited {
         command: String,
+        code: String,
+        host_fingerprint: String,
         expires_in_secs: u64,
     },
     PeerAdded {
@@ -168,7 +170,7 @@ pub enum FrontendEvent {
 pub enum FrontendRequest {
     Sync,
     Invite,
-    Pair { endpoint: String, ticket: String },
+    Pair { endpoint: String, code: String },
     Peers,
     Unpair { id: String },
     Status,
@@ -242,7 +244,7 @@ mod tests {
             FrontendRequest::Invite,
             FrontendRequest::Pair {
                 endpoint: "desktop.local:4252".into(),
-                ticket: "ticket".into(),
+                code: "123456".into(),
             },
             FrontendRequest::Peers,
             FrontendRequest::Unpair {
@@ -269,6 +271,18 @@ mod tests {
                 connected: true,
                 active_addr: Some("192.168.1.20:53000".parse().unwrap()),
             }],
+        };
+        let json = serde_json::to_string(&event).unwrap();
+        assert_eq!(serde_json::from_str::<FrontendEvent>(&json).unwrap(), event);
+    }
+
+    #[test]
+    fn invited_event_round_trips_code_and_fingerprint() {
+        let event = FrontendEvent::Invited {
+            command: "cathop pair 192.168.1.20:4252 123456".into(),
+            code: "123456".into(),
+            host_fingerprint: "ab:cd".into(),
+            expires_in_secs: 180,
         };
         let json = serde_json::to_string(&event).unwrap();
         assert_eq!(serde_json::from_str::<FrontendEvent>(&json).unwrap(), event);

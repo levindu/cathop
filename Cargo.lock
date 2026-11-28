@@ -212,7 +212,6 @@ dependencies = [
 name = "cathop"
 version = "0.18.0"
 dependencies = [
- "base64",
  "cathop-clipboard",
  "cathop-ipc",
  "cathop-proto",

@@ -63,11 +63,8 @@ impl CathopConnection {
             .ok_or(ConnectError::UnknownPeer(handle))?;
         let endpoint = resolve_endpoint(&record.id)
             .ok_or_else(|| ConnectError::InvalidPeerId(record.id.clone()))?;
-        let connect = pairing_transport::connect_tls(
-            endpoint,
-            self.cert.clone(),
-            Some(&record.fingerprint),
-        );
+        let connect =
+            pairing_transport::connect_tls(endpoint, self.cert.clone(), Some(&record.fingerprint));
         let deadline = tokio::time::sleep(std::time::Duration::from_secs(2));
         tokio::pin!(deadline);
         let (mut conn, actual_fingerprint) = tokio::select! {

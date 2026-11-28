@@ -30,7 +30,7 @@ use crate::{
     listen::{
         CathopListener, ListenEvent, ListenerCreationError, PairingOutbound, PairingProtocol,
     },
-    pairing::{self, INVITE_TTL, PairTicket, PairingError, tokens_equal},
+    pairing::{self, INVITE_TTL, PairCode, PairingError, tokens_equal},
     peer_manager::{PeerHandle, PeerManager},
     state::{PeerStore, StateError},
 };
@@ -74,6 +74,10 @@ pub enum ServiceError {
 /// frame from echoing back between peers.
 const RECENT_FORWARD_TTL: Duration = Duration::from_secs(1);
 
+/// How many wrong codes may be submitted before an invite is locked.
+const MAX_PAIR_ATTEMPTS: u32 = 5;
+const PAIR_LOCKOUT: Duration = Duration::from_secs(60);
+
 fn clipboard_hash(content: &str) -> u64 {
     let mut hasher = DefaultHasher::new();
     content.hash(&mut hasher);
@@ -105,23 +109,23 @@ fn state_peer(record: PeerRecord) -> crate::state::PeerRecord {
     }
 }
 
-/// A joining peer accepts a host only if its certificate fingerprint
-/// matches the one embedded in the invite ticket.
-fn validate_pair_outcome(
-    ticket: &PairTicket,
-    host: PeerRecord,
-) -> Result<PeerRecord, PairingError> {
-    if host.fingerprint != ticket.host_fingerprint() {
-        return Err(PairingError::HostFingerprintMismatch {
-            expected: ticket.host_fingerprint().to_owned(),
-            actual: host.fingerprint,
-        });
-    }
-    Ok(host)
-}
-
 struct PendingInvite {
     expires_at: Instant,
+    failed_attempts: u32,
+    locked_until: Option<Instant>,
+}
+
+/// Records one rejected pairing attempt. Returns false for an invite that is
+/// already expired, which is ignored rather than extended.
+fn note_bad_attempt(invite: &mut PendingInvite, now: Instant) -> bool {
+    if invite.expires_at <= now {
+        return false;
+    }
+    invite.failed_attempts += 1;
+    if invite.failed_attempts >= MAX_PAIR_ATTEMPTS {
+        invite.locked_until = Some(now + PAIR_LOCKOUT);
+    }
+    true
 }
 
 pub struct Service {
@@ -256,17 +260,18 @@ impl Service {
                 self.notify(FrontendEvent::Sync(snapshot)).await;
             }
             FrontendRequest::Invite => match self.create_invite() {
-                Ok(command) => {
+                Ok((command, code)) => {
                     self.notify(FrontendEvent::Invited {
                         command,
+                        code: code.as_str().to_owned(),
+                        host_fingerprint: self.fingerprint.clone(),
                         expires_in_secs: INVITE_TTL.as_secs(),
                     })
                     .await
                 }
                 Err(e) => self.notify(FrontendEvent::Error(e)).await,
             },
-            FrontendRequest::Pair { endpoint, ticket } => match self.pair(&endpoint, &ticket).await
-            {
+            FrontendRequest::Pair { endpoint, code } => match self.pair(&endpoint, &code).await {
                 Ok(peer) => {
                     self.peers.add_peer(ipc_peer(state_peer(peer.clone())));
                     self.notify(FrontendEvent::PeerAdded { peer }).await
@@ -302,25 +307,29 @@ impl Service {
         }
     }
 
-    fn create_invite(&mut self) -> Result<String, String> {
-        let ticket = PairTicket::new(self.fingerprint.clone()).map_err(|e| e.to_string())?;
+    fn create_invite(&mut self) -> Result<(String, PairCode), String> {
+        let code = loop {
+            let candidate = PairCode::generate().map_err(|e| e.to_string())?;
+            if !self.pending_invites.contains_key(&candidate.token()) {
+                break candidate;
+            }
+        };
         let host = pairing::default_invite_host().map_err(|e| e.to_string())?;
-        let command = pairing::invite_command(&host, self.port, &ticket);
+        let command = pairing::invite_command(&host, self.port, &code);
         self.pending_invites.insert(
-            *ticket.token(),
+            code.token(),
             PendingInvite {
                 expires_at: Instant::now() + INVITE_TTL,
+                failed_attempts: 0,
+                locked_until: None,
             },
         );
         self.listener.set_pairing_open(true);
-        Ok(command)
+        Ok((command, code))
     }
 
-    async fn pair(&mut self, endpoint: &str, ticket: &str) -> Result<PeerRecord, PairingError> {
-        let ticket = PairTicket::decode(ticket)?;
-        if ticket.is_expired() {
-            return Err(PairingError::Expired);
-        }
+    async fn pair(&mut self, endpoint: &str, code: &str) -> Result<PeerRecord, PairingError> {
+        let code = PairCode::parse(code)?;
         let (host, port) = pairing::parse_endpoint(endpoint)?;
         let addr = (host, port)
             .to_socket_addrs()
@@ -335,8 +344,8 @@ impl Service {
             self.fingerprint.clone(),
             host_endpoint,
         );
-        let outcome = connector.pair(addr, &ticket).await?;
-        let host = validate_pair_outcome(&ticket, ipc_peer(outcome.host))?;
+        let outcome = connector.pair(addr, &code).await?;
+        let host = ipc_peer(outcome.host);
         self.peer_store
             .upsert_peer(state_peer(host.clone()))
             .map_err(|e| PairingError::Rejected(e.to_string()))?;
@@ -445,22 +454,38 @@ impl Service {
         connect_addr: String,
     ) {
         self.prune_pending_invites();
-        let valid = self
+        let now = Instant::now();
+        let matched = self
             .pending_invites
-            .iter()
-            .any(|(t, invite)| tokens_equal(t, &token) && invite.expires_at > Instant::now());
+            .keys()
+            .find(|t| tokens_equal(t, &token))
+            .copied();
+        let locked = matched
+            .and_then(|key| self.pending_invites[&key].locked_until)
+            .is_some_and(|until| until > now);
+        let valid = matched.is_some() && !locked;
         let peer_id = if connect_addr.is_empty() {
             addr.to_string()
         } else {
             connect_addr
         };
         if !valid || self.peer_store.is_authorized(&fingerprint) {
-            let event = ProtoEvent::PairRejected {
-                reason: if !valid {
-                    "invalid or expired ticket".to_owned()
+            if matched.is_none() {
+                for invite in self.pending_invites.values_mut() {
+                    note_bad_attempt(invite, now);
+                }
+            }
+            let reason = if !valid {
+                if locked {
+                    "too many attempts"
                 } else {
-                    "already paired".to_owned()
-                },
+                    "invalid or expired code"
+                }
+            } else {
+                "already paired"
+            };
+            let event = ProtoEvent::PairRejected {
+                reason: reason.to_owned(),
             };
             let _ = self
                 .pairing_protocol
@@ -615,26 +640,34 @@ async fn recv_clipboard(monitor: &mut Option<ClipboardMonitor>) -> Option<Clipbo
 mod tests {
     use super::*;
 
-    const FP_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    const FP_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    fn pending(now: Instant) -> PendingInvite {
+        PendingInvite {
+            expires_at: now + INVITE_TTL,
+            failed_attempts: 0,
+            locked_until: None,
+        }
+    }
 
     #[test]
-    fn joiner_accepts_only_expected_fingerprint() {
-        let ticket = PairTicket::new(FP_A.to_owned()).unwrap();
-        let host = PeerRecord {
-            id: "host:4252".into(),
-            fingerprint: FP_B.to_owned(),
-            clipboard_send: true,
-        };
-        assert!(matches!(
-            validate_pair_outcome(&ticket, host),
-            Err(PairingError::HostFingerprintMismatch { .. })
-        ));
-        let good = PeerRecord {
-            id: "host:4252".into(),
-            fingerprint: FP_A.to_owned(),
-            clipboard_send: true,
-        };
-        assert!(validate_pair_outcome(&ticket, good).is_ok());
+    fn bad_attempts_lock_the_invite_after_five_failures() {
+        let now = Instant::now();
+        let mut invite = pending(now);
+        for expected in 1..MAX_PAIR_ATTEMPTS {
+            assert!(note_bad_attempt(&mut invite, now));
+            assert_eq!(invite.failed_attempts, expected);
+            assert_eq!(invite.locked_until, None);
+        }
+        assert!(note_bad_attempt(&mut invite, now));
+        assert_eq!(invite.locked_until, Some(now + PAIR_LOCKOUT));
+    }
+
+    #[test]
+    fn expired_invite_is_ignored_by_attempt_tracking() {
+        let now = Instant::now();
+        let mut invite = pending(now);
+        invite.expires_at = now;
+        assert!(!note_bad_attempt(&mut invite, now));
+        assert_eq!(invite.failed_attempts, 0);
+        assert_eq!(invite.locked_until, None);
     }
 }

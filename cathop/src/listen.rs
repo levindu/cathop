@@ -345,7 +345,7 @@ fn spawn_accept_task(
                         let _ = t.send(ListenEvent::Accept {
                             addr,
                             session,
-                            fingerprint: fp,
+                            fingerprint: fp.clone(),
                         });
                         let (read_half, write_half) = tokio::io::split(conn);
                         // Writer task: drain the channel and write to the TLS stream.
@@ -357,7 +357,8 @@ fn spawn_accept_task(
                                 }
                             }
                         });
-                        read_loop(write_handle, read_half, addr, session, t, s, cn).await;
+                        drop(write_handle);
+                        read_loop(read_half, addr, session, t, s, cn, fp).await;
                     });
                 }
                 Err(e) => log::warn!("accept: {e}"),
@@ -409,13 +410,13 @@ fn spawn_supervisor_task(
 }
 
 async fn read_loop(
-    _write_handle: JoinHandle<()>,
     mut conn: tokio::io::ReadHalf<tokio_rustls::server::TlsStream<TcpStream>>,
     addr: SocketAddr,
     session: ListenerSession,
     tx: Sender<ListenEvent>,
     sessions: ListenerSessions,
     conns: Rc<AsyncMutex<HashMap<SocketAddr, AcceptedConnection>>>,
+    peer_fingerprint: String,
 ) {
     let hello_ok = Rc::new(Cell::new(false));
     loop {
@@ -431,7 +432,7 @@ async fn read_loop(
                 let _ = tx.send(ListenEvent::Pairing {
                     addr,
                     session,
-                    fingerprint: String::new(),
+                    fingerprint: peer_fingerprint.clone(),
                     event: frame,
                 });
             }
@@ -528,7 +529,7 @@ impl tokio_rustls::rustls::client::danger::ServerCertVerifier for FingerprintVer
         Ok(tokio_rustls::rustls::client::danger::HandshakeSignatureValid::assertion())
     }
     fn supported_verify_schemes(&self) -> Vec<tokio_rustls::rustls::SignatureScheme> {
-        vec![]
+        crate::pairing_transport::supported_signature_schemes()
     }
 }
 
@@ -582,6 +583,6 @@ impl tokio_rustls::rustls::server::danger::ClientCertVerifier for FingerprintVer
         Ok(tokio_rustls::rustls::client::danger::HandshakeSignatureValid::assertion())
     }
     fn supported_verify_schemes(&self) -> Vec<tokio_rustls::rustls::SignatureScheme> {
-        vec![]
+        crate::pairing_transport::supported_signature_schemes()
     }
 }

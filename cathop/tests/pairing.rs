@@ -1,5 +1,5 @@
 use cathop::{
-    pairing::{PairTicket, invite_command, parse_endpoint},
+    pairing::{PairCode, invite_command, parse_endpoint},
     state::{PeerRecord, PeerStore},
 };
 use tempfile::TempDir;
@@ -8,12 +8,9 @@ const FP: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 
 #[test]
 fn invite_command_format_has_exact_shape() {
-    let ticket = PairTicket::new(FP.to_owned()).unwrap();
-    let command = invite_command("192.168.1.20", 4252, &ticket);
-    assert_eq!(
-        command,
-        format!("cathop pair 192.168.1.20:4252 {}", ticket.encode())
-    );
+    let code = PairCode::parse("000123").unwrap();
+    let command = invite_command("192.168.1.20", 4252, &code);
+    assert_eq!(command, "cathop pair 192.168.1.20:4252 000123");
 }
 
 #[test]

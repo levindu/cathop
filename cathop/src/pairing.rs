@@ -21,8 +21,6 @@ pub(crate) fn tokens_equal(a: &[u8; 32], b: &[u8; 32]) -> bool {
 pub enum PairingError {
     #[error("invalid pairing code; expected six digits")]
     InvalidCode,
-    #[error("pairing code expired")]
-    Expired,
     #[error("could not determine invite address")]
     NoInviteAddress,
     #[error("invalid endpoint `{0}`; expected HOST:PORT")]
@@ -52,7 +50,12 @@ impl PairCode {
     pub fn generate() -> Result<Self, PairingError> {
         use rand::Rng;
         let n = rand::rngs::OsRng.gen_range(0..1_000_000u32);
-        Ok(Self(format!("{n:06}").into_bytes().try_into().expect("six digits")))
+        Ok(Self(
+            format!("{n:06}")
+                .into_bytes()
+                .try_into()
+                .expect("six digits"),
+        ))
     }
 
     pub fn parse(s: &str) -> Result<Self, PairingError> {
@@ -129,15 +132,6 @@ impl PairingConnector {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn new_for_test() -> Self {
-        Self {
-            cert: vec![],
-            local_fingerprint: String::new(),
-            connect_addr: String::new(),
-        }
-    }
-
     pub async fn pair(
         &self,
         endpoint: SocketAddr,
@@ -153,7 +147,7 @@ impl PairingConnector {
             token: code.token(),
             connect_addr: self.connect_addr.clone(),
         };
-        let bytes = cathop_proto::encode_fixed_event(&request)?;
+        let bytes = cathop_proto::encode_frame(&request)?;
         tokio::io::AsyncWriteExt::write_all(&mut conn, &bytes).await?;
         let response =
             crate::pairing_transport::read_pair_response(&mut conn, PAIR_RESPONSE_TIMEOUT).await?;
