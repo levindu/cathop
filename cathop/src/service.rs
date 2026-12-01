@@ -546,7 +546,13 @@ impl Service {
         let from = self.fingerprint.clone();
         let key = (from.clone(), clipboard_hash(&content));
         self.recent_forwarded.insert(key, Instant::now());
-        for handle in self.peers.clipboard_send_targets() {
+        let targets = self.peers.clipboard_send_targets();
+        log::debug!(
+            "local clipboard event: {} bytes, {} send targets",
+            content.len(),
+            targets.len()
+        );
+        for handle in targets {
             let Some((peer, runtime)) = self.peers.peer(handle) else {
                 continue;
             };
@@ -568,6 +574,10 @@ impl Service {
     }
 
     async fn handle_clipboard_received(&mut self, from_fingerprint: String, content: String) {
+        log::debug!(
+            "clipboard received from {from_fingerprint}: {} bytes",
+            content.len()
+        );
         if let Some(monitor) = self.clipboard_monitor.as_ref() {
             monitor.update_last_content(content.clone());
         }

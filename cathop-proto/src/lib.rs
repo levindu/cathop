@@ -629,7 +629,10 @@ pub const MAX_FRAME_SIZE: usize = 16 * 1024 * 1024;
 
 /// Encode a length-prefixed frame: 4-byte BE length + payload.
 pub fn encode_frame(event: &ProtoEvent) -> Result<Vec<u8>, ProtocolError> {
-    let payload = encode_fixed_event(event)?;
+    let payload = match event {
+        ProtoEvent::Clipboard { .. } => encode_clipboard_event(event)?,
+        _ => encode_fixed_event(event)?,
+    };
     let len = payload.len() as u32;
     let mut buf = Vec::with_capacity(4 + payload.len());
     buf.extend_from_slice(&len.to_be_bytes());
@@ -656,7 +659,7 @@ pub async fn read_frame<S: tokio::io::AsyncRead + Unpin>(
         .read_exact(&mut buf)
         .await
         .map_err(|_| ProtocolError::BufferTooSmall)?;
-    decode_fixed_event(&buf)
+    decode_proto_datagram(&buf)
 }
 
 /// Read one length-prefixed frame from a synchronous reader.
@@ -673,12 +676,23 @@ pub fn read_frame_from<R: std::io::Read>(reader: &mut R) -> Result<ProtoEvent, P
     reader
         .read_exact(&mut buf)
         .map_err(|_| ProtocolError::BufferTooSmall)?;
-    decode_fixed_event(&buf)
+    decode_proto_datagram(&buf)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stream_frame_round_trips_clipboard() {
+        let event = ProtoEvent::Clipboard {
+            from_fingerprint: "aa:bb".into(),
+            content: "hello clipboard".into(),
+        };
+        let bytes = encode_frame(&event).expect("encode");
+        let decoded = read_frame_from(&mut std::io::Cursor::new(bytes)).expect("decode");
+        assert_eq!(decoded, event);
+    }
 
     #[test]
     fn clipboard_round_trip() {
