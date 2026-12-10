@@ -7,7 +7,7 @@ use std::{
     collections::{HashMap, HashSet},
     hash::{DefaultHasher, Hash, Hasher},
     io,
-    net::{SocketAddr, ToSocketAddrs},
+    net::{IpAddr, SocketAddr, ToSocketAddrs},
     rc::Rc,
     sync::{Arc, Mutex as StdMutex},
     time::{Duration, Instant},
@@ -25,7 +25,7 @@ use tokio::signal;
 
 use crate::{
     config::{StartupConfig, StartupConfigError},
-    connection::CathopConnection,
+    connection::{CathopConnection, KEEPALIVE_INTERVAL},
     crypto,
     listen::{
         CathopListener, ListenEvent, ListenerCreationError, PairingOutbound, PairingProtocol,
@@ -111,18 +111,24 @@ fn state_peer(record: PeerRecord) -> crate::state::PeerRecord {
 
 struct PendingInvite {
     expires_at: Instant,
-    failed_attempts: u32,
+    /// Failed attempts counted per source IP so a single hostile
+    /// machine cannot burn the invite's attempt budget for everyone.
+    failed_by_source: HashMap<IpAddr, u32>,
     locked_until: Option<Instant>,
 }
 
-/// Records one rejected pairing attempt. Returns false for an invite that is
-/// already expired, which is ignored rather than extended.
-fn note_bad_attempt(invite: &mut PendingInvite, now: Instant) -> bool {
+/// Records one rejected pairing attempt from `source`. The invite locks
+/// once the *same* source has failed `MAX_PAIR_ATTEMPTS` times, so one
+/// attacker address cannot lock out a legitimate joiner from another
+/// address. Returns false for an invite that is already expired, which
+/// is ignored rather than extended.
+fn note_bad_attempt(invite: &mut PendingInvite, source: IpAddr, now: Instant) -> bool {
     if invite.expires_at <= now {
         return false;
     }
-    invite.failed_attempts += 1;
-    if invite.failed_attempts >= MAX_PAIR_ATTEMPTS {
+    let attempts = invite.failed_by_source.entry(source).or_insert(0);
+    *attempts += 1;
+    if *attempts >= MAX_PAIR_ATTEMPTS {
         invite.locked_until = Some(now + PAIR_LOCKOUT);
     }
     true
@@ -202,6 +208,8 @@ impl Service {
     pub async fn run(&mut self) -> Result<(), ServiceError> {
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut keepalive = tokio::time::interval(KEEPALIVE_INTERVAL);
+        keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 request = self.frontend_listener.next() => {
@@ -212,6 +220,12 @@ impl Service {
                     self.prune_pending_invites();
                     self.listener
                         .set_pairing_open(!self.pending_invites.is_empty());
+                }
+                _ = keepalive.tick() => {
+                    // BDD: Ping/Pong keep sessions alive; sessions that
+                    // miss too many Pongs are dropped and re-dial on the
+                    // next clipboard send.
+                    self.connection.keepalive_tick().await;
                 }
                 event = recv_clipboard(&mut self.clipboard_monitor) => {
                     self.handle_local_clipboard_event(event).await
@@ -259,7 +273,7 @@ impl Service {
                 };
                 self.notify(FrontendEvent::Sync(snapshot)).await;
             }
-            FrontendRequest::Invite => match self.create_invite() {
+            FrontendRequest::Invite { host } => match self.create_invite(host.as_deref()) {
                 Ok((command, code)) => {
                     self.notify(FrontendEvent::Invited {
                         command,
@@ -307,20 +321,31 @@ impl Service {
         }
     }
 
-    fn create_invite(&mut self) -> Result<(String, PairCode), String> {
+    fn create_invite(&mut self, host_override: Option<&str>) -> Result<(String, PairCode), String> {
         let code = loop {
             let candidate = PairCode::generate().map_err(|e| e.to_string())?;
             if !self.pending_invites.contains_key(&candidate.token()) {
                 break candidate;
             }
         };
-        let host = pairing::default_invite_host().map_err(|e| e.to_string())?;
-        let command = pairing::invite_command(&host, self.port, &code);
+        // `cathop invite --host HOST[:PORT]` forces the advertised
+        // address; otherwise prefer a normal LAN IPv4 over whatever
+        // the default-route (often VPN) interface reports.
+        let (host, port) = match host_override {
+            Some(spec) => {
+                pairing::resolve_host_override(spec, self.port).map_err(|e| e.to_string())?
+            }
+            None => (
+                pairing::default_invite_host().map_err(|e| e.to_string())?,
+                self.port,
+            ),
+        };
+        let command = pairing::invite_command(&host, port, &code);
         self.pending_invites.insert(
             code.token(),
             PendingInvite {
                 expires_at: Instant::now() + INVITE_TTL,
-                failed_attempts: 0,
+                failed_by_source: HashMap::new(),
                 locked_until: None,
             },
         );
@@ -396,6 +421,36 @@ impl Service {
             ListenEvent::Accept {
                 addr, fingerprint, ..
             } => self.handle_peer_accept(addr, fingerprint).await,
+            ListenEvent::Disconnected { addr, .. } => {
+                // BDD: status must return to disconnected. Inbound peer
+                // records are keyed by the remote endpoint, so match by
+                // the session's source address.
+                log::debug!("peer session from {addr} ended");
+                self.peers.clear_runtime_by_addr(addr);
+            }
+            ListenEvent::Msg {
+                event: ProtoEvent::Ping,
+                addr,
+                session,
+            } => {
+                // BDD: a Ping on an established session is answered
+                // with a Pong so the peer keeps the session alive.
+                let _ = self
+                    .pairing_protocol
+                    .send(PairingOutbound::Peer {
+                        addr,
+                        session,
+                        event: ProtoEvent::Pong(true),
+                    })
+                    .await;
+            }
+            ListenEvent::Msg {
+                event: ProtoEvent::Pong(_),
+                ..
+            } => {
+                // Outbound-session Pongs are handled by the connection
+                // reader task.
+            }
             _ => {}
         }
     }
@@ -417,6 +472,9 @@ impl Service {
         let Some((record, _)) = self.peers.peer(handle) else {
             return;
         };
+        // The peer now has a live inbound TLS session; reflect that in
+        // `status` until a Disconnected event clears it again.
+        self.peers.set_runtime(handle, source_addr);
         // Keep the listening port the peer advertised at pairing time;
         // the inbound source port is ephemeral and would be wrong to dial.
         let new_ip = source_addr.ip();
@@ -452,6 +510,7 @@ impl Service {
     ) {
         self.prune_pending_invites();
         let now = Instant::now();
+        let source = addr.ip();
         let matched = self
             .pending_invites
             .keys()
@@ -461,18 +520,28 @@ impl Service {
             .and_then(|key| self.pending_invites[&key].locked_until)
             .is_some_and(|until| until > now);
         let valid = matched.is_some() && !locked;
-        let peer_id = if connect_addr.is_empty() {
-            addr.to_string()
+        // The joiner's self-reported `connect_addr` only supplies the
+        // port it listens on; the host part is attacker-controlled and
+        // is replaced by the address the connection actually came from
+        // (mirroring `handle_peer_accept`'s endpoint self-healing).
+        let advertised_port = if connect_addr.is_empty() {
+            None
         } else {
-            connect_addr
+            pairing::parse_endpoint(&connect_addr)
+                .ok()
+                .map(|(_, port)| port)
         };
-        if !valid || self.peer_store.is_authorized(&fingerprint) {
+        if !valid || self.peer_store.is_authorized(&fingerprint) || advertised_port.is_none() {
             if matched.is_none() {
+                // Count failures per source IP so one hostile machine
+                // cannot lock the invite for a joiner elsewhere.
                 for invite in self.pending_invites.values_mut() {
-                    note_bad_attempt(invite, now);
+                    note_bad_attempt(invite, source, now);
                 }
             }
-            let reason = if !valid {
+            let reason = if advertised_port.is_none() {
+                "invalid connect address"
+            } else if !valid {
                 if locked {
                     "too many attempts"
                 } else {
@@ -494,14 +563,31 @@ impl Service {
                 .await;
             return;
         }
+        let peer_id = format!("{source}:{}", advertised_port.expect("validated above"));
         let record = PeerRecord {
             id: peer_id.clone(),
             fingerprint: fingerprint.clone(),
             clipboard_send: true,
         };
-        // Persist before sending the acceptance; roll back if delivery fails.
+        // Remember whether an endpoint with this id already existed, so
+        // a failed delivery can restore exactly the prior state instead
+        // of deleting a pre-existing record that happens to share the id.
+        let preexisting = self.peer_store.get_peer(&peer_id);
+        // Persist before sending the acceptance. If validation or the
+        // write fails, reject without mutating anything.
         if let Err(e) = self.peer_store.upsert_peer(state_peer(record.clone())) {
             log::warn!("failed to persist paired peer: {e}");
+            let _ = self
+                .pairing_protocol
+                .send(PairingOutbound::Peer {
+                    addr,
+                    session,
+                    event: ProtoEvent::PairRejected {
+                        reason: "failed to persist peer".to_owned(),
+                    },
+                })
+                .await;
+            return;
         }
         let event = ProtoEvent::PairAccepted {
             // The host echoes back the joining peer's fingerprint so it can
@@ -527,8 +613,18 @@ impl Service {
             self.peers.add_peer(ipc_peer(record.clone()));
         } else {
             // Delivery failed: roll back both the persistent record and
-            // any in-memory entry so the peer is fully unpaired.
-            let _ = self.peer_store.remove_peer(&peer_id);
+            // any in-memory entry so the peer is fully unpaired. Restore
+            // a pre-existing record instead of deleting it.
+            match preexisting {
+                Some(old) => {
+                    if let Err(e) = self.peer_store.upsert_peer(old) {
+                        log::warn!("failed to restore pre-existing peer {peer_id}: {e}");
+                    }
+                }
+                None => {
+                    let _ = self.peer_store.remove_peer(&peer_id);
+                }
+            }
             if let Some(handle) = self.peers.peer_by_id(&peer_id) {
                 self.connection.remove(handle).await;
                 self.peers.remove_peer(handle);
@@ -640,21 +736,44 @@ mod tests {
     fn pending(now: Instant) -> PendingInvite {
         PendingInvite {
             expires_at: now + INVITE_TTL,
-            failed_attempts: 0,
+            failed_by_source: HashMap::new(),
             locked_until: None,
         }
     }
 
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
     #[test]
-    fn bad_attempts_lock_the_invite_after_five_failures() {
+    fn bad_attempts_lock_the_invite_after_five_failures_from_one_source() {
         let now = Instant::now();
+        let attacker = ip("10.0.0.66");
         let mut invite = pending(now);
         for expected in 1..MAX_PAIR_ATTEMPTS {
-            assert!(note_bad_attempt(&mut invite, now));
-            assert_eq!(invite.failed_attempts, expected);
+            assert!(note_bad_attempt(&mut invite, attacker, now));
+            assert_eq!(invite.failed_by_source[&attacker], expected);
             assert_eq!(invite.locked_until, None);
         }
-        assert!(note_bad_attempt(&mut invite, now));
+        assert!(note_bad_attempt(&mut invite, attacker, now));
+        assert_eq!(invite.locked_until, Some(now + PAIR_LOCKOUT));
+    }
+
+    #[test]
+    fn one_attacker_cannot_lock_the_invite_for_other_addresses() {
+        // Four failures from each of two sources: neither alone reaches
+        // the lock threshold, so a legitimate joiner is unaffected.
+        let now = Instant::now();
+        let attacker = ip("10.0.0.66");
+        let joiner = ip("10.0.0.67");
+        let mut invite = pending(now);
+        for _ in 0..(MAX_PAIR_ATTEMPTS - 1) {
+            assert!(note_bad_attempt(&mut invite, attacker, now));
+            assert!(note_bad_attempt(&mut invite, joiner, now));
+        }
+        assert_eq!(invite.locked_until, None);
+        // The joiner itself only locks after its own five failures.
+        assert!(note_bad_attempt(&mut invite, joiner, now));
         assert_eq!(invite.locked_until, Some(now + PAIR_LOCKOUT));
     }
 
@@ -663,8 +782,8 @@ mod tests {
         let now = Instant::now();
         let mut invite = pending(now);
         invite.expires_at = now;
-        assert!(!note_bad_attempt(&mut invite, now));
-        assert_eq!(invite.failed_attempts, 0);
+        assert!(!note_bad_attempt(&mut invite, ip("10.0.0.66"), now));
+        assert!(invite.failed_by_source.is_empty());
         assert_eq!(invite.locked_until, None);
     }
 }

@@ -37,7 +37,12 @@ pub enum TopCommand {
     /// Run the clipboard daemon (default)
     Daemon,
     /// Print a one-shot six-digit pairing code
-    Invite,
+    Invite {
+        /// Advertise this HOST (or HOST:PORT) instead of the
+        /// auto-detected LAN address
+        #[arg(long)]
+        host: Option<String>,
+    },
     /// Pair with a host using a six-digit code
     Pair { endpoint: String, code: String },
     /// List saved peers
@@ -61,7 +66,7 @@ impl TopCommand {
 pub async fn run(command: TopCommand, config_override: Option<PathBuf>) -> Result<(), CliError> {
     match command {
         TopCommand::Daemon | TopCommand::Firewall(_) => unreachable!("handled by main"),
-        TopCommand::Invite
+        TopCommand::Invite { .. }
         | TopCommand::Pair { .. }
         | TopCommand::Peers
         | TopCommand::Unpair { .. }
@@ -73,7 +78,7 @@ async fn execute(command: TopCommand, config_override: Option<PathBuf>) -> Resul
     crate::config::StartupConfig::new(config_override)?;
     let (mut rx, mut tx) = connect_async(Some(Duration::from_secs(2))).await?;
     let request = match &command {
-        TopCommand::Invite => FrontendRequest::Invite,
+        TopCommand::Invite { host } => FrontendRequest::Invite { host: host.clone() },
         TopCommand::Pair { endpoint, code } => FrontendRequest::Pair {
             endpoint: endpoint.clone(),
             code: code.clone(),
@@ -109,7 +114,7 @@ async fn execute(command: TopCommand, config_override: Option<PathBuf>) -> Resul
 /// belongs to a different request.
 fn respond(command: &TopCommand, event: FrontendEvent) -> Option<Result<(), CliError>> {
     let relevant = match event {
-        FrontendEvent::Invited { .. } => matches!(command, TopCommand::Invite),
+        FrontendEvent::Invited { .. } => matches!(command, TopCommand::Invite { .. }),
         FrontendEvent::PeerAdded { .. } => matches!(command, TopCommand::Pair { .. }),
         FrontendEvent::PeerRemoved { .. } => matches!(command, TopCommand::Unpair { .. }),
         FrontendEvent::Peers(_) => matches!(command, TopCommand::Peers),
@@ -191,7 +196,19 @@ mod tests {
         );
         assert_eq!(
             TopCommand::parse_from(&["cathop", "invite"]).unwrap(),
-            TopCommand::Invite
+            TopCommand::Invite { host: None }
+        );
+        assert_eq!(
+            TopCommand::parse_from(&["cathop", "invite", "--host", "192.168.1.5"]).unwrap(),
+            TopCommand::Invite {
+                host: Some("192.168.1.5".into())
+            }
+        );
+        assert_eq!(
+            TopCommand::parse_from(&["cathop", "invite", "--host", "192.168.1.5:9000"]).unwrap(),
+            TopCommand::Invite {
+                host: Some("192.168.1.5:9000".into())
+            }
         );
         assert_eq!(
             TopCommand::parse_from(&["cathop", "pair", "desktop:4252", "000123"]).unwrap(),
@@ -238,7 +255,13 @@ mod tests {
         assert!(respond(&TopCommand::Peers, FrontendEvent::Peers(vec![])).is_some());
 
         // Errors always answer whichever request is in flight.
-        assert!(respond(&TopCommand::Invite, FrontendEvent::Error("x".into())).is_some());
+        assert!(
+            respond(
+                &TopCommand::Invite { host: None },
+                FrontendEvent::Error("x".into())
+            )
+            .is_some()
+        );
     }
 
     #[test]

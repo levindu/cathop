@@ -10,6 +10,7 @@ use cathop_proto::{ProtoEvent, encode_frame, read_frame};
 use thiserror::Error;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
+use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio_rustls::TlsStream;
 
 use crate::{
@@ -19,11 +20,50 @@ use crate::{
 };
 
 type Session = TlsStream<TcpStream>;
+type SessionHalf = tokio::io::ReadHalf<Session>;
 
 /// How long repeated outbound failures for one peer are suppressed.
 /// A sleeping or unpaired peer fails on every clipboard copy; warning
 /// once a minute keeps the cause visible without flooding the log.
 const SEND_FAILURE_WARN_COOLDOWN: Duration = Duration::from_secs(60);
+
+/// How often a Ping is sent on an established outbound session.
+pub const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
+
+/// How many consecutive unanswered Pings mark a session dead. A dead
+/// session is dropped so the next clipboard send re-dials the peer.
+pub const KEEPALIVE_MAX_MISSED: u32 = 3;
+
+/// Pure keepalive decision logic: one tick per
+/// [`KEEPALIVE_INTERVAL`], reset on every Pong.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KeepaliveState {
+    missed: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeepaliveDecision {
+    /// Send a Ping on this tick.
+    Ping,
+    /// The peer missed too many consecutive Pongs; drop the session.
+    Dead,
+}
+
+impl KeepaliveState {
+    /// A Pong arrived; the peer is alive again.
+    pub fn on_pong(&mut self) {
+        self.missed = 0;
+    }
+
+    /// One keepalive interval elapsed without a Pong.
+    pub fn on_tick(&mut self) -> KeepaliveDecision {
+        if self.missed >= KEEPALIVE_MAX_MISSED {
+            return KeepaliveDecision::Dead;
+        }
+        self.missed += 1;
+        KeepaliveDecision::Ping
+    }
+}
 
 /// Rate limiter for dial/send failures. The first failure is always
 /// reported; later ones for the same peer wait out the cooldown.
@@ -63,12 +103,20 @@ impl From<cathop_proto::ProtocolError> for ConnectError {
     }
 }
 
+/// A live outbound session. Writes go through a channel drained by the
+/// session's writer task so the read side can run concurrently.
+#[derive(Clone)]
+struct OutboundConn {
+    write: UnboundedSender<Vec<u8>>,
+}
+
 #[derive(Clone)]
 pub struct CathopConnection {
     cert: Vec<u8>,
-    conns: Rc<tokio::sync::Mutex<HashMap<PeerHandle, Session>>>,
+    conns: Rc<tokio::sync::Mutex<HashMap<PeerHandle, OutboundConn>>>,
     peers: Rc<PeerManager>,
     failures: Rc<RefCell<SendFailureLog>>,
+    keepalive: Rc<RefCell<HashMap<PeerHandle, KeepaliveState>>>,
 }
 
 impl CathopConnection {
@@ -78,6 +126,7 @@ impl CathopConnection {
             conns: Rc::new(tokio::sync::Mutex::new(HashMap::new())),
             peers,
             failures: Rc::new(RefCell::new(SendFailureLog::default())),
+            keepalive: Rc::new(RefCell::new(HashMap::new())),
         }
     }
 
@@ -141,34 +190,132 @@ impl CathopConnection {
                 )));
             }
         }
-        self.conns.lock().await.insert(handle, conn);
+        let (read_half, write_half) = tokio::io::split(conn);
+        let (write_tx, mut write_rx) = unbounded_channel::<Vec<u8>>();
+        // Writer task: drain the channel onto the TLS stream so the
+        // read side below can run concurrently.
+        tokio::task::spawn_local(async move {
+            let mut stream = write_half;
+            while let Some(bytes) = write_rx.recv().await {
+                if stream.write_all(&bytes).await.is_err() {
+                    break;
+                }
+            }
+        });
+        // Reader task: keeps the keepalive state fresh and detects a
+        // peer that went away (read EOF breaks the loop below).
+        let reader = self.clone();
+        tokio::task::spawn_local(async move {
+            reader.read_loop(handle, read_half).await;
+        });
+        self.conns
+            .lock()
+            .await
+            .insert(handle, OutboundConn { write: write_tx });
+        self.keepalive
+            .borrow_mut()
+            .insert(handle, KeepaliveState::default());
         // The peer is reachable at this endpoint; record it so `status`
         // can report the live session and later fan-out can reuse it.
         self.peers.set_runtime(handle, endpoint);
         Ok(())
     }
 
+    /// Reads frames from an established outbound session until the peer
+    /// goes away. Outbound sessions only carry keepalive traffic here;
+    /// clipboard frames arrive over the inbound listener sessions.
+    async fn read_loop(&self, handle: PeerHandle, mut conn: SessionHalf) {
+        loop {
+            let frame = match read_frame(&mut conn).await {
+                Ok(frame) => frame,
+                Err(_) => break,
+            };
+            match frame {
+                ProtoEvent::Pong(true) => {
+                    if let Some(state) = self.keepalive.borrow_mut().get_mut(&handle) {
+                        state.on_pong();
+                    }
+                }
+                ProtoEvent::Ping => {
+                    // The peer probes us; answer to keep its session
+                    // alive (BDD: a Ping is answered with a Pong).
+                    let _ = self.write_frame(handle, &ProtoEvent::Pong(true)).await;
+                }
+                other => {
+                    log::debug!("ignoring inbound frame on outbound session: {other:?}");
+                }
+            }
+        }
+        self.drop_session(handle).await;
+    }
+
+    /// Drops a cached session so the next clipboard send re-dials the
+    /// peer, and flips its runtime back to disconnected.
+    async fn drop_session(&self, handle: PeerHandle) {
+        self.conns.lock().await.remove(&handle);
+        self.keepalive.borrow_mut().remove(&handle);
+        self.peers.clear_runtime(handle);
+    }
+
+    /// One keepalive round: send a Ping on every established outbound
+    /// session, and drop sessions that missed too many Pongs.
+    pub async fn keepalive_tick(&self) {
+        let handles: Vec<PeerHandle> = self.conns.lock().await.keys().copied().collect();
+        for handle in handles {
+            let decision = self
+                .keepalive
+                .borrow_mut()
+                .entry(handle)
+                .or_default()
+                .on_tick();
+            match decision {
+                KeepaliveDecision::Ping => {
+                    if let Err(e) = self.write_frame(handle, &ProtoEvent::Ping).await {
+                        log::debug!("keepalive ping for peer {handle} failed: {e}");
+                    }
+                }
+                KeepaliveDecision::Dead => {
+                    if let Some((peer, _)) = self.peers.peer(handle) {
+                        log::info!(
+                            "peer {} missed {KEEPALIVE_MAX_MISSED} keepalive pings; dropping session",
+                            peer.id
+                        );
+                    }
+                    self.drop_session(handle).await;
+                }
+            }
+        }
+    }
+
+    async fn write_frame(
+        &self,
+        handle: PeerHandle,
+        event: &ProtoEvent,
+    ) -> Result<(), ConnectError> {
+        let bytes = encode_frame(event)?;
+        let guard = self.conns.lock().await;
+        let conn = guard
+            .get(&handle)
+            .ok_or_else(|| ConnectError::Msg(String::from("no connection for peer")))?;
+        conn.write
+            .send(bytes)
+            .map_err(|_| ConnectError::Msg(String::from("peer connection closed")))
+    }
+
     pub async fn send(&self, handle: PeerHandle, event: ProtoEvent) -> Result<(), ConnectError> {
         if !self.is_connected(handle).await {
             self.connect_to_peer(handle).await?;
         }
-        let mut guard = self.conns.lock().await;
-        let conn = guard
-            .get_mut(&handle)
-            .ok_or_else(|| ConnectError::Msg(String::from("no connection for peer")))?;
-        let bytes = encode_frame(&event)?;
-        if let Err(e) = conn.write_all(&bytes).await {
-            guard.remove(&handle);
-            return Err(ConnectError::Msg(e.to_string()));
-        }
-        Ok(())
+        self.write_frame(handle, &event).await
     }
 
     pub async fn remove(&self, handle: PeerHandle) {
         self.conns.lock().await.remove(&handle);
+        self.keepalive.borrow_mut().remove(&handle);
     }
     pub async fn terminate(&self) {
         self.conns.lock().await.clear();
+        self.keepalive.borrow_mut().clear();
     }
 }
 
@@ -186,8 +333,33 @@ fn resolve_endpoint(id: &str) -> Option<SocketAddr> {
 
 #[cfg(test)]
 mod tests {
-    use super::{SEND_FAILURE_WARN_COOLDOWN, SendFailureLog};
+    use super::{
+        KEEPALIVE_MAX_MISSED, KeepaliveDecision, KeepaliveState, SEND_FAILURE_WARN_COOLDOWN,
+        SendFailureLog,
+    };
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn three_missed_pongs_mark_the_session_dead() {
+        let mut state = KeepaliveState::default();
+        for _ in 0..KEEPALIVE_MAX_MISSED {
+            assert_eq!(state.on_tick(), KeepaliveDecision::Ping);
+        }
+        // The next interval starts with `MAX_MISSED` unanswered pings.
+        assert_eq!(state.on_tick(), KeepaliveDecision::Dead);
+    }
+
+    #[test]
+    fn pong_resets_the_missed_count() {
+        let mut state = KeepaliveState::default();
+        state.on_tick();
+        state.on_tick();
+        state.on_pong();
+        // Only one consecutive miss after the Pong: keep pinging.
+        for _ in 0..KEEPALIVE_MAX_MISSED {
+            assert_eq!(state.on_tick(), KeepaliveDecision::Ping);
+        }
+    }
 
     #[test]
     fn send_failure_warns_once_per_cooldown_per_peer() {

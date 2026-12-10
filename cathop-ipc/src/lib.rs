@@ -169,10 +169,19 @@ pub enum FrontendEvent {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum FrontendRequest {
     Sync,
-    Invite,
-    Pair { endpoint: String, code: String },
+    /// Request an invite ticket. `host` optionally overrides the
+    /// advertised `HOST` (or `HOST:PORT`) in the printed pair command.
+    Invite {
+        host: Option<String>,
+    },
+    Pair {
+        endpoint: String,
+        code: String,
+    },
     Peers,
-    Unpair { id: String },
+    Unpair {
+        id: String,
+    },
     Status,
 }
 
@@ -241,7 +250,10 @@ mod tests {
     fn peer_requests_round_trip() {
         for request in [
             FrontendRequest::Sync,
-            FrontendRequest::Invite,
+            FrontendRequest::Invite { host: None },
+            FrontendRequest::Invite {
+                host: Some("192.168.1.5:9000".into()),
+            },
             FrontendRequest::Pair {
                 endpoint: "desktop.local:4252".into(),
                 code: "123456".into(),

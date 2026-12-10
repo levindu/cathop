@@ -106,11 +106,55 @@ pub fn invite_command(host: &str, port: u16, code: &PairCode) -> String {
 
 pub fn default_invite_host() -> Result<String, PairingError> {
     let iface = netdev::get_default_interface().map_err(|_| PairingError::NoInviteAddress)?;
-    iface
-        .ipv4_addrs()
-        .first()
-        .map(|n| n.to_string())
+    let addrs: Vec<std::net::Ipv4Addr> = iface.ipv4_addrs();
+    select_invite_ipv4(&addrs)
+        .map(|ip| ip.to_string())
         .ok_or(PairingError::NoInviteAddress)
+}
+
+/// Picks the IPv4 address to advertise in an invite. A normal LAN
+/// address is preferred; loopback, link-local, and benchmark ranges
+/// (198.18.0.0/15, commonly a VPN's default route) are skipped. If
+/// nothing usable exists, the first address is kept as a last resort
+/// rather than failing the invite.
+pub fn select_invite_ipv4(addrs: &[std::net::Ipv4Addr]) -> Option<std::net::Ipv4Addr> {
+    addrs
+        .iter()
+        .copied()
+        .find(|ip| is_usable_lan_ipv4(*ip))
+        .or_else(|| addrs.first().copied())
+}
+
+fn is_usable_lan_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    !ip.is_loopback()
+        && !ip.is_link_local()
+        && !ip.is_unspecified()
+        && !ip.is_broadcast()
+        && !ip.is_multicast()
+        && !is_benchmark_range(ip)
+}
+
+/// The RFC 2544 benchmark range 198.18.0.0/15 is often assigned to a
+/// VPN's default-route interface; advertising it would make the invite
+/// command unreachable on the LAN.
+fn is_benchmark_range(ip: std::net::Ipv4Addr) -> bool {
+    let [a, b, _, _] = ip.octets();
+    a == 198 && (b & 0xfe) == 18
+}
+
+/// Resolves a user-supplied `HOST` or `HOST:PORT` invite override. A
+/// bare host keeps the daemon's listen port.
+pub fn resolve_host_override(
+    spec: &str,
+    fallback_port: u16,
+) -> Result<(String, u16), PairingError> {
+    if spec.contains(':') {
+        return parse_endpoint(spec);
+    }
+    if spec.is_empty() {
+        return Err(PairingError::InvalidEndpoint(spec.to_owned()));
+    }
+    Ok((spec.to_owned(), fallback_port))
 }
 
 pub struct PairingConnector {
@@ -234,5 +278,61 @@ mod tests {
         other[31] = 2;
         assert!(tokens_equal(&token, &token));
         assert!(!tokens_equal(&token, &other));
+    }
+
+    fn v4(s: &str) -> std::net::Ipv4Addr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn invite_host_prefers_a_normal_lan_address() {
+        // 198.18.0.1 is the benchmark range a VPN default route often
+        // reports; the LAN address must win.
+        let addrs = [v4("198.18.0.1"), v4("192.168.1.20")];
+        assert_eq!(select_invite_ipv4(&addrs), Some(v4("192.168.1.20")));
+    }
+
+    #[test]
+    fn invite_host_skips_unusable_addresses() {
+        let addrs = [
+            v4("127.0.0.1"),
+            v4("169.254.1.1"),
+            v4("198.19.0.1"),
+            v4("10.0.0.5"),
+        ];
+        assert_eq!(select_invite_ipv4(&addrs), Some(v4("10.0.0.5")));
+    }
+
+    #[test]
+    fn invite_host_falls_back_to_the_only_available_address() {
+        assert_eq!(
+            select_invite_ipv4(&[v4("198.18.0.1")]),
+            Some(v4("198.18.0.1"))
+        );
+        assert_eq!(select_invite_ipv4(&[]), None);
+    }
+
+    #[test]
+    fn benchmark_range_is_recognized() {
+        for ip in ["198.18.0.1", "198.18.255.254", "198.19.0.1"] {
+            assert!(is_benchmark_range(v4(ip)), "{ip} should be benchmark");
+        }
+        for ip in ["198.17.255.1", "198.20.0.1", "192.168.1.20"] {
+            assert!(!is_benchmark_range(v4(ip)), "{ip} should not be benchmark");
+        }
+    }
+
+    #[test]
+    fn host_override_accepts_bare_host_and_host_port() {
+        assert_eq!(
+            resolve_host_override("192.168.1.5", 4252).unwrap(),
+            ("192.168.1.5".to_owned(), 4252)
+        );
+        assert_eq!(
+            resolve_host_override("192.168.1.5:9000", 4252).unwrap(),
+            ("192.168.1.5".to_owned(), 9000)
+        );
+        assert!(resolve_host_override("", 4252).is_err());
+        assert!(resolve_host_override("192.168.1.5:notaport", 4252).is_err());
     }
 }
