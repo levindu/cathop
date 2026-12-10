@@ -57,6 +57,39 @@ impl Drop for InFlightGuard {
     }
 }
 
+/// Stuck conditions (outstanding reads, wedged clipboard writes) repeat on
+/// every tick or every inbound frame; warn at most once per window while
+/// one holds.
+const WARN_COOLDOWN: Duration = Duration::from_secs(60);
+
+/// Rate limiter for warnings that would otherwise fire on every tick while
+/// a stuck condition holds. Pure decision logic — callers pass `now`, so
+/// the once-per-window contract is testable without sleeping. Mirrors
+/// `connection::SendFailureLog`.
+pub(crate) struct WarnLimiter {
+    last: Option<Instant>,
+    window: Duration,
+}
+
+impl WarnLimiter {
+    pub(crate) const fn new(window: Duration) -> Self {
+        Self { last: None, window }
+    }
+
+    /// `true` when `now` is at least `window` past the previous allowed
+    /// warning (always `true` the first time); records `now` when allowing.
+    pub(crate) fn allow(&mut self, now: Instant) -> bool {
+        if self
+            .last
+            .is_some_and(|at| now.duration_since(at) < self.window)
+        {
+            return false;
+        }
+        self.last = Some(now);
+        true
+    }
+}
+
 /// Errors constructing a [`ClipboardMonitor`].
 #[derive(Debug, Error)]
 pub enum ClipboardMonitorError {
@@ -117,6 +150,11 @@ impl ClipboardMonitor {
 
         tokio::spawn(async move {
             let mut check_interval = interval(Duration::from_millis(POLL_MS));
+            // Rate-limit the "cap reached" warning and remember when the
+            // cap first held, so the log says how long reads have been
+            // stuck instead of repeating a bare line every 500 ms.
+            let mut cap_warn = WarnLimiter::new(WARN_COOLDOWN);
+            let mut cap_stuck_since: Option<Instant> = None;
 
             loop {
                 check_interval.tick().await;
@@ -151,11 +189,21 @@ impl ClipboardMonitor {
                 // polling so a fresh connection can still see the
                 // clipboard, but stop adding stuck reads to the pile.
                 if !can_start_poll(in_flight.load(Ordering::Relaxed)) {
-                    log::warn!(
-                        "{MAX_IN_FLIGHT_READS} clipboard reads are still outstanding; skipping this tick"
-                    );
+                    let now = Instant::now();
+                    let since = *cap_stuck_since.get_or_insert(now);
+                    let stuck_for = now.duration_since(since);
+                    // This branch runs on every tick while the cap holds;
+                    // warn at most once per window (the very first capped
+                    // tick has nothing to report yet — the duration is 0).
+                    if !stuck_for.is_zero() && cap_warn.allow(now) {
+                        log::warn!(
+                            "{MAX_IN_FLIGHT_READS} clipboard reads are still outstanding \
+                             for {stuck_for:?}; skipping this tick"
+                        );
+                    }
                     continue;
                 }
+                cap_stuck_since = None;
                 in_flight.fetch_add(1, Ordering::Relaxed);
                 let guard = InFlightGuard(in_flight.clone());
 
@@ -185,59 +233,29 @@ impl ClipboardMonitor {
                             }
                         };
 
-                        // Check if content changed
-                        let mut last_content = last_content_clone2.lock().unwrap();
-                        let mut last_change = last_change_clone2.lock().unwrap();
-
-                        let last_change_elapsed = last_change.map(|t| t.elapsed());
-                        // App-source suppression. Frontmost-app lookup
-                        // and the macOS concealed-pasteboard probe both
-                        // run only after we've decided the content
-                        // actually changed (see PollDecision::classify).
-                        // Pre-compute the inputs here so the classifier
-                        // stays a pure function.
-                        let needs_decision = PollDecision::content_might_emit(
+                        // Check if content changed. Two-phase so the
+                        // frontmost-app lookup (which can shell out to
+                        // swaymsg/hyprctl/osascript) never runs while
+                        // `last_content`/`last_change` are held: an
+                        // inbound `update_last_content` from the service
+                        // task must not block behind the subprocess.
+                        let (decision, concealed, suppressed) = decide_and_store(
                             &current_text,
-                            last_content.as_deref(),
-                            last_change_elapsed,
+                            &last_content_clone2,
+                            &last_change_clone2,
+                            || {
+                                // App-source suppression: probes run only
+                                // after we've decided the content might
+                                // emit (see PollDecision::classify).
+                                let concealed = is_concealed_clipboard();
+                                let suppressed = if concealed {
+                                    None
+                                } else {
+                                    is_suppressed(&suppression_clone2)
+                                };
+                                (concealed, suppressed)
+                            },
                         );
-                        let (concealed, suppressed) = if needs_decision {
-                            let concealed = is_concealed_clipboard();
-                            let suppressed = if concealed {
-                                None
-                            } else {
-                                is_suppressed(&suppression_clone2)
-                            };
-                            (concealed, suppressed)
-                        } else {
-                            (false, None)
-                        };
-                        let decision = PollDecision::classify(
-                            &current_text,
-                            last_content.as_deref(),
-                            last_change_elapsed,
-                            concealed,
-                            suppressed.is_some(),
-                        );
-                        // Always advance `last_content` after a state-
-                        // changing decision (Suppressed or Emit),
-                        // regardless of which suppression branch
-                        // fired. The earlier "blind to suppressed
-                        // value" approach left `last_content` at the
-                        // previous emitted value, which made every
-                        // subsequent 500ms poll see the SAME
-                        // suppressed content as "changed" and re-run
-                        // the suppression check. Any focus shift
-                        // between polls (user alt-tabs after copying
-                        // a password) would then find a non-
-                        // suppressed frontmost and leak the password.
-                        // PollDecision::advances_state pins this
-                        // contract — see the unit tests at the
-                        // bottom of this file.
-                        if decision.advances_state() {
-                            *last_content = Some(current_text.clone());
-                            *last_change = Some(Instant::now());
-                        }
                         match decision {
                             PollDecision::Unchanged => {}
                             PollDecision::Debounced => {
@@ -366,6 +384,71 @@ fn is_suppressed(list: &SuppressionList) -> Option<AppIdent> {
     log::debug!("clipboard suppression check: list={snapshot:?} active={active:?}");
     let active = active?;
     snapshot.into_iter().find(|s| s.matches(&active))
+}
+
+/// One poll cycle's decision. Phase 1 snapshots the shared state under
+/// short locks and runs the suppression probes with NO locks held; phase 2
+/// re-locks only to compare against the live state and store a
+/// state-changing result.
+///
+/// Splitting the lock scope matters: [`is_suppressed`] can shell out to
+/// `swaymsg`/`hyprctl`/`osascript` and wait, while the service task's
+/// `update_last_content` takes these same mutexes on every inbound frame —
+/// holding the locks across the subprocess stalled IPC and fan-out for its
+/// whole duration.
+///
+/// The probes are gated on the phase-1 snapshot but classified against the
+/// phase-2 live state; that is safe because the only other writer
+/// (`update_last_content`) stamps `last_change = now`, so any state change
+/// between the phases lands inside the 200 ms debounce window and
+/// [`PollDecision::classify`] returns `Debounced` (or `Unchanged`) before
+/// the probe inputs can matter.
+///
+/// Always advance `last_content` after a state-changing decision
+/// (Suppressed or Emit), regardless of which suppression branch fired. The
+/// earlier "blind to suppressed value" approach left `last_content` at the
+/// previous emitted value, which made every subsequent 500ms poll see the
+/// SAME suppressed content as "changed" and re-run the suppression check.
+/// Any focus shift between polls (user alt-tabs after copying a password)
+/// would then find a non-suppressed frontmost and leak the password.
+/// `PollDecision::advances_state` pins this contract — see the unit tests
+/// at the bottom of this file.
+fn decide_and_store(
+    current_text: &str,
+    last_content: &Mutex<Option<String>>,
+    last_change: &Mutex<Option<Instant>>,
+    probes: impl FnOnce() -> (bool, Option<AppIdent>),
+) -> (PollDecision, bool, Option<AppIdent>) {
+    // Phase 1: consistent snapshot; guards drop at the end of this block,
+    // before any (possibly slow) probe runs.
+    let needs_decision = {
+        let content = last_content.lock().unwrap();
+        let change = last_change.lock().unwrap();
+        let elapsed = change.as_ref().map(|t| t.elapsed());
+        PollDecision::content_might_emit(current_text, content.as_deref(), elapsed)
+    };
+    let (concealed, suppressed) = if needs_decision {
+        probes()
+    } else {
+        (false, None)
+    };
+
+    // Phase 2: lock only to compare and store.
+    let mut content = last_content.lock().unwrap();
+    let mut change = last_change.lock().unwrap();
+    let last_change_elapsed = change.as_ref().map(|t| t.elapsed());
+    let decision = PollDecision::classify(
+        current_text,
+        content.as_deref(),
+        last_change_elapsed,
+        concealed,
+        suppressed.is_some(),
+    );
+    if decision.advances_state() {
+        *content = Some(current_text.to_owned());
+        *change = Some(Instant::now());
+    }
+    (decision, concealed, suppressed)
 }
 
 /// Returns `true` the first time it's called, and on every later
@@ -642,5 +725,75 @@ mod tests {
             assert_eq!(counter.load(Ordering::Relaxed), 1);
         }
         assert_eq!(counter.load(Ordering::Relaxed), 0);
+    }
+
+    /// The service task's `update_last_content` must never wait behind the
+    /// frontmost-app subprocess: suppression probes run while NO content
+    /// lock is held. If the old lock-then-probe order were back, both
+    /// `try_lock`s below would fail.
+    #[test]
+    fn suppression_probes_run_without_content_locks_held() {
+        let last_content = Mutex::new(None::<String>);
+        let last_change = Mutex::new(None::<Instant>);
+        let (decision, concealed, suppressed) =
+            decide_and_store("new", &last_content, &last_change, || {
+                // Stands in for the swaymsg/hyprctl/osascript lookup.
+                assert!(
+                    last_content.try_lock().is_ok(),
+                    "last_content locked during suppression probe"
+                );
+                assert!(
+                    last_change.try_lock().is_ok(),
+                    "last_change locked during suppression probe"
+                );
+                (false, None)
+            });
+        assert_eq!(decision, PollDecision::Emit);
+        assert!(!concealed);
+        assert!(suppressed.is_none());
+        assert_eq!(*last_content.lock().unwrap(), Some("new".to_owned()));
+    }
+
+    /// Content that hasn't changed must not pay for the subprocess at all.
+    #[test]
+    fn probes_are_skipped_when_content_is_unchanged() {
+        let last_content = Mutex::new(Some("same".to_owned()));
+        let last_change = Mutex::new(Some(Instant::now()));
+        let (decision, ..) = decide_and_store("same", &last_content, &last_change, || {
+            panic!("suppression probe must not run for unchanged content");
+        });
+        assert_eq!(decision, PollDecision::Unchanged);
+    }
+
+    /// Observable suppression behaviour is unchanged by the lock reordering:
+    /// a suppressed frontmost app still blocks local emission, and state
+    /// still advances (focus-race contract).
+    #[test]
+    fn suppressed_probe_blocks_emission_and_advances_state() {
+        let last_content = Mutex::new(Some("plain".to_owned()));
+        let last_change = Mutex::new(Some(Instant::now() - Duration::from_secs(60)));
+        let (decision, concealed, suppressed) =
+            decide_and_store("secret", &last_content, &last_change, || {
+                (false, Some(AppIdent::LinuxWayland("1password".to_owned())))
+            });
+        assert_eq!(decision, PollDecision::Suppressed);
+        assert!(!concealed);
+        assert!(suppressed.is_some());
+        assert_eq!(*last_content.lock().unwrap(), Some("secret".to_owned()));
+    }
+
+    /// Stuck-condition warnings must fire at most once per window, not on
+    /// every 500 ms tick while the condition holds. Pure logic: synthetic
+    /// `Instant`s, no sleeps.
+    #[test]
+    fn warn_limiter_allows_first_warn_then_one_per_window() {
+        let window = Duration::from_secs(60);
+        let mut limiter = WarnLimiter::new(window);
+        let t0 = Instant::now();
+        assert!(limiter.allow(t0), "first warn is always allowed");
+        assert!(!limiter.allow(t0 + Duration::from_secs(59)));
+        assert!(limiter.allow(t0 + window));
+        assert!(!limiter.allow(t0 + window + Duration::from_millis(1)));
+        assert!(limiter.allow(t0 + window * 2));
     }
 }

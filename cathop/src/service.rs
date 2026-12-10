@@ -581,7 +581,12 @@ impl Service {
             .set(ClipboardEvent::Text(content.clone()))
             .await
         {
-            log::warn!("failed to set local clipboard: {e}");
+            // A write that timed out was already warned (rate-limited) at
+            // its source; warning again here would log once per inbound
+            // frame while the compositor stays wedged.
+            if !matches!(e, ClipboardError::Timeout(_)) {
+                log::warn!("failed to set local clipboard: {e}");
+            }
         }
         let key = (from_fingerprint.clone(), clipboard_hash(&content));
         if self.recent_forwarded.contains_key(&key) {
