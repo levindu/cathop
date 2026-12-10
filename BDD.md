@@ -86,7 +86,8 @@ Feature: Pairing and invites
   Scenario: Host accepts a matching ticket
     Given an invite ticket encoding the joiner's certificate fingerprint
     When the joiner dials the host and sends the pair request
-    Then the host persists the joiner under the address the joiner advertises
+    Then the host persists the joiner under its connection source IP
+      and advertised port
     And replies `PairAccepted` with the joiner's fingerprint
 
   Scenario: Joiner validates the echoed fingerprint

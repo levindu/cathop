@@ -51,7 +51,9 @@ and `cathop status` manage local state.
 
 ```sh
 cathop daemon                     # run the daemon (default with no subcommand)
-cathop invite                     # print a one-shot pairing command
+cathop invite [--host HOST[:PORT]]
+                                    # print a one-shot pairing command
+                                    # (--host overrides the advertised address)
 cathop pair HOST:PORT CODE       # pair with an inviting host
 cathop peers                      # list saved peers
 cathop unpair HOST:PORT           # remove a peer from this machine only
@@ -75,7 +77,8 @@ There is no mDNS discovery, DNS resolution, latency probing, or config watching.
 
 - Clipboard frames travel through TLS-over-TCP with mutual certificate authentication.
 - Local IPC is token-authenticated: the daemon generates a random 32-byte token at every start and stores it with owner-only permissions next to the IPC socket; every CLI request must carry it, and requests with a missing or wrong token are rejected. On Unix the channel is a Unix domain socket; on Windows it is an authenticated localhost TCP port (`127.0.0.1:5252`), not a named pipe.
-- Pairing uses a one-shot six-digit code valid for three minutes; five bad attempts lock it for 60 seconds.
+- Pairing uses a one-shot six-digit code valid for three minutes; five bad attempts from one source address lock that invite for 60 seconds.
+- Established sessions exchange a Ping/Pong keepalive every 30 seconds; a session that misses three consecutive Pongs is dropped so the next clipboard send re-dials, and `cathop status` reflects the disconnect.
 - The joining side trusts the host certificate on first use and prints its fingerprint for comparison; later connections pin the saved fingerprint.
 - Unknown fingerprints cannot connect.
 - Clipboard messages are limited to 16 MiB.

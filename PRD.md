@@ -97,11 +97,13 @@ The default command when no subcommand is given. Binds the TLS listener on
 `port`, starts the clipboard monitor and service loop, and serves IPC clients.
 Fails if another daemon already holds the IPC socket.
 
-### `cathop invite`
+### `cathop invite [--host HOST[:PORT]]`
 
 Asks the daemon for a one-shot six-digit code and prints the complete
 `cathop pair HOST:PORT CODE` command plus the host fingerprint. The code expires
-after three minutes and is single-use.
+after three minutes and is single-use. The advertised `HOST` defaults to a
+normal LAN IPv4 address (loopback, link-local, and benchmark ranges such as
+198.18.0.0/15 are skipped); `--host` overrides it for VPN or multi-NIC hosts.
 
 ### `cathop pair HOST:PORT CODE`
 
@@ -141,7 +143,10 @@ event. There is no second daemon instance and no daemon prompt.
   sessions independently.
 - A connection starts with a `Hello` carrying the `CATHOP\0\0` protocol magic.
   Both sides echo it; a peer that does not present matching magic is refused.
-- `Ping`/`Pong` events keep sessions alive.
+- `Ping`/`Pong` events keep sessions alive: each side pings an established
+  session every 30 seconds, answers an inbound `Ping` with `Pong`, and drops a
+  cached session after three consecutive missed `Pong`s (the next clipboard
+  send re-dials, and `status` shows the peer as disconnected).
 - There is exactly one endpoint per peer. No mDNS, DNS, address racing, latency
   probing, or network locking.
 - Endpoint self-healing: when an already-paired peer re-dials the host, the
@@ -160,12 +165,14 @@ event. There is no second daemon instance and no daemon prompt.
   there (trust on first use), and records the observed fingerprint. The code is
   the credential, not the fingerprint.
 - The host checks the token against its pending invites, persists the joining
-  peer, and replies `PairAccepted` with the joiner's fingerprint.
+  peer under the connection's source IP and the advertised port, and replies
+  `PairAccepted` with the joiner's fingerprint.
 - The joiner validates the echo against its own fingerprint, persists the host
   under the user-entered endpoint, and reports `PeerAdded` with the observed
   host fingerprint so the user can compare it with the host's `invite` output.
-- Five bad attempts lock an invite for 60 seconds; expired invites are pruned
-  at the three-minute boundary. A new invite resets the counter.
+- Five bad attempts from one source address lock an invite for 60 seconds;
+  expired invites are pruned at the three-minute boundary. A new invite resets
+  the counters.
 - Trust on first use means a first-time machine-in-the-middle could go
   unnoticed; users should compare the printed fingerprints. Subsequent
   connections pin the saved fingerprint, so later MITM attempts are rejected.
