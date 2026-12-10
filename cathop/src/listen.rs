@@ -284,15 +284,20 @@ fn is_listenable_addr(ip: IpAddr) -> bool {
 }
 
 fn enumerate_listenable_addrs() -> Vec<IpAddr> {
-    if_addrs::get_if_addrs()
-        .unwrap_or_default()
+    listenable_addrs(netdev::get_interfaces().into_iter().flat_map(interface_ips))
+}
+
+/// All unicast addresses assigned to one interface.
+fn interface_ips(iface: netdev::Interface) -> impl Iterator<Item = IpAddr> {
+    iface
+        .ipv4
         .into_iter()
-        .map(|i| match i.addr {
-            if_addrs::IfAddr::V4(v4) => IpAddr::V4(v4.ip),
-            if_addrs::IfAddr::V6(v6) => IpAddr::V6(v6.ip),
-        })
-        .filter(|ip| is_listenable_addr(*ip))
-        .collect()
+        .map(|net| IpAddr::V4(net.addr()))
+        .chain(iface.ipv6.into_iter().map(|net| IpAddr::V6(net.addr())))
+}
+
+fn listenable_addrs(ips: impl Iterator<Item = IpAddr>) -> Vec<IpAddr> {
+    ips.filter(|ip| is_listenable_addr(*ip)).collect()
 }
 
 fn spawn_accept_task(
@@ -1218,6 +1223,29 @@ mod tests {
                 Err(tokio::sync::mpsc::error::TryRecvError::Empty)
             ),
             "the newer connection's writer sender must stay alive"
+        );
+    }
+}
+
+#[cfg(test)]
+mod if_addr_tests {
+    use super::*;
+
+    #[test]
+    fn listenable_addrs_keep_unicast_and_drop_local_or_link_local() {
+        let ips = [
+            IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 1, 20)),
+            IpAddr::V4(std::net::Ipv4Addr::new(169, 254, 1, 20)),
+            IpAddr::V6("fe80::1".parse().unwrap()),
+            IpAddr::V6("fd00::1".parse().unwrap()),
+        ];
+        assert_eq!(
+            listenable_addrs(ips.into_iter()),
+            vec![
+                IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 1, 20)),
+                IpAddr::V6("fd00::1".parse().unwrap()),
+            ]
         );
     }
 }

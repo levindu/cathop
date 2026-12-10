@@ -66,10 +66,13 @@ impl Display for ClipboardEvent {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
             ClipboardEvent::Text(text) => {
-                let preview = if text.len() > 50 {
-                    format!("{}...", &text[..50])
+                // Char-based truncation: a byte slice at 50 can split a
+                // multi-byte character and panic (see the CJK test).
+                let head: String = text.chars().take(50).collect();
+                let preview = if head.len() < text.len() {
+                    format!("{head}...")
                 } else {
-                    text.clone()
+                    head
                 };
                 write!(f, "clipboard(text: {preview})")
             }
@@ -682,6 +685,15 @@ pub fn read_frame_from<R: std::io::Read>(reader: &mut R) -> Result<ProtoEvent, P
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_of_multibyte_text_does_not_panic_on_char_boundary() {
+        // A 100-char CJK string is 300 UTF-8 bytes; a byte-slice
+        // preview at 50 bytes lands mid-character and panics.
+        let text: String = "漢".repeat(100);
+        let rendered = ClipboardEvent::Text(text).to_string();
+        assert!(rendered.contains("clipboard(text:"));
+    }
 
     #[test]
     fn stream_frame_round_trips_clipboard() {

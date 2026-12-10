@@ -42,7 +42,6 @@ rustls = { version = "0.23.18", default-features = false, features = [
     "ring",
 ] }
 sha2 = "0.10.8"
-if-addrs = "0.13"
 if-watch = { version = "3.2", features = ["tokio"] }
 netdev = "0.43"
 

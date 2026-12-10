@@ -103,7 +103,6 @@ pub struct ClipboardMonitor {
     _event_tx: Sender<ClipboardEvent>,
     last_content: Arc<Mutex<Option<String>>>,
     last_change: Arc<Mutex<Option<Instant>>>,
-    enabled: Arc<Mutex<bool>>,
 }
 
 impl ClipboardMonitor {
@@ -305,27 +304,12 @@ impl ClipboardMonitor {
             _event_tx: event_tx,
             last_content,
             last_change,
-            enabled,
         })
     }
 
     /// Receive the next clipboard event
     pub async fn recv(&mut self) -> Option<ClipboardEvent> {
         self.event_rx.recv().await
-    }
-
-    /// Enable clipboard monitoring
-    pub fn enable(&self) {
-        let mut enabled = self.enabled.lock().unwrap();
-        *enabled = true;
-        log::info!("Clipboard monitoring enabled");
-    }
-
-    /// Disable clipboard monitoring
-    pub fn disable(&self) {
-        let mut enabled = self.enabled.lock().unwrap();
-        *enabled = false;
-        log::info!("Clipboard monitoring disabled");
     }
 
     /// Update the last known clipboard content (called when we set the clipboard)

@@ -1,4 +1,4 @@
-use crate::{ConnectionError, FrontendEvent, FrontendRequest, IpcError};
+use crate::{AuthedRequest, ConnectionError, FrontendEvent, FrontendRequest, IpcError};
 use std::{
     cmp::min,
     io,
@@ -24,6 +24,7 @@ pub struct AsyncFrontendEventReader {
 }
 
 pub struct AsyncFrontendRequestWriter {
+    token: String,
     #[cfg(unix)]
     tx: WriteHalf<UnixStream>,
     #[cfg(windows)]
@@ -48,7 +49,12 @@ impl Stream for AsyncFrontendEventReader {
 
 impl AsyncFrontendRequestWriter {
     pub async fn request(&mut self, request: FrontendRequest) -> Result<(), io::Error> {
-        let mut json = serde_json::to_string(&request).unwrap();
+        // Every request carries the daemon-generated IPC auth token.
+        let wire = AuthedRequest {
+            token: self.token.clone(),
+            request,
+        };
+        let mut json = serde_json::to_string(&wire).unwrap();
         log::debug!("requesting: {json}");
         json.push('\n');
         self.tx.write_all(json.as_bytes()).await?;
@@ -71,12 +77,33 @@ pub async fn connect_async(
     let (rx, tx): (ReadHalf<UnixStream>, WriteHalf<UnixStream>) = tokio::io::split(stream);
     #[cfg(windows)]
     let (rx, tx): (ReadHalf<TcpStream>, WriteHalf<TcpStream>) = tokio::io::split(stream);
+    // The daemon writes the token file right after binding the
+    // socket, so a client that raced past the connect loop may need
+    // a brief retry before the file holds this run's token.
+    let token = load_token_with_retry(Duration::from_secs(2)).await?;
     let buf_reader = BufReader::new(rx);
     let lines = buf_reader.lines();
     let lines_stream = LinesStream::new(lines);
     let reader = AsyncFrontendEventReader { lines_stream };
-    let writer = AsyncFrontendRequestWriter { tx };
+    let writer = AsyncFrontendRequestWriter { token, tx };
     Ok((reader, writer))
+}
+
+/// Read the daemon IPC token, retrying briefly while the daemon is
+/// still writing it out.
+async fn load_token_with_retry(timeout: Duration) -> Result<String, ConnectionError> {
+    let mut backoff = Duration::from_millis(10);
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        match crate::load_ipc_token() {
+            Ok(token) => return Ok(token),
+            Err(e) if tokio::time::Instant::now() >= deadline => {
+                return Err(ConnectionError::Token(e));
+            }
+            Err(_) => tokio::time::sleep(backoff).await,
+        }
+        backoff = min(backoff.saturating_mul(2), Duration::from_millis(200));
+    }
 }
 
 /// wait for the cathop socket to come online

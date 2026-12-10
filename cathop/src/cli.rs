@@ -119,9 +119,8 @@ fn respond(command: &TopCommand, event: FrontendEvent) -> Option<Result<(), CliE
         FrontendEvent::PeerRemoved { .. } => matches!(command, TopCommand::Unpair { .. }),
         FrontendEvent::Peers(_) => matches!(command, TopCommand::Peers),
         FrontendEvent::Status { .. } => matches!(command, TopCommand::Status),
-        // An error always answers the request that is in flight.
+        // Errors always answer the request that is in flight.
         FrontendEvent::Error(_) => true,
-        _ => false,
     };
     if !relevant {
         return None;
@@ -180,7 +179,6 @@ fn print_event(event: FrontendEvent) -> Result<(), CliError> {
             Ok(())
         }
         FrontendEvent::Error(message) => Err(CliError::Daemon(message)),
-        _ => Ok(()),
     }
 }
 

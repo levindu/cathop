@@ -16,7 +16,7 @@ use std::{
 use cathop_clipboard::{ClipboardEmulation, ClipboardError, ClipboardMonitor, SuppressionList};
 use cathop_ipc::{
     AppIdent, AsyncFrontendListener, FrontendEvent, FrontendRequest, HostKind, IpcError,
-    IpcListenerCreationError, PeerRecord, PeerRuntimeSnapshot, PeerSnapshot,
+    IpcListenerCreationError, PeerRecord, PeerRuntimeSnapshot,
 };
 use cathop_proto::{ClipboardEvent, ProtoEvent};
 use futures::StreamExt;
@@ -266,13 +266,6 @@ impl Service {
             None => return,
         };
         match request {
-            FrontendRequest::Sync => {
-                let snapshot = PeerSnapshot {
-                    peers: self.peer_store.peers().into_iter().map(ipc_peer).collect(),
-                    clipboard_suppress_apps: self.peer_store.suppression(),
-                };
-                self.notify(FrontendEvent::Sync(snapshot)).await;
-            }
             FrontendRequest::Invite { host } => match self.create_invite(host.as_deref()) {
                 Ok((command, code)) => {
                     self.notify(FrontendEvent::Invited {

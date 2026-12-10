@@ -12,7 +12,8 @@ Cathop is a breaking fork of [Mousehop v0.7.1](https://github.com/jondkinney/mou
 - Exact `HOST:PORT` endpoints per peer
 - Per-peer clipboard-send control
 - Clipboard privacy suppression by frontmost application
-- CLI control over a local Unix/named-pipe IPC socket
+- CLI control over a token-authenticated local IPC socket (Unix domain
+  socket; an authenticated localhost TCP port on Windows)
 
 ## Quick start
 
@@ -58,7 +59,7 @@ cathop status                     # show daemon and peer status
 cathop firewall [--remove] [--dry-run]
 ```
 
-All commands except `daemon` and `firewall` require a running daemon and talk to it over local IPC. Pass `--config PATH` (global) to use an alternate configuration directory.
+All commands except `daemon` and `firewall` require a running daemon and talk to it over local IPC. Pass `--config PATH` (global) to use an alternate configuration file (a `config.toml` path; by default the file is read from the configuration directory below).
 
 ## Configuration
 
@@ -73,6 +74,7 @@ There is no mDNS discovery, DNS resolution, latency probing, or config watching.
 ## Security
 
 - Clipboard frames travel through TLS-over-TCP with mutual certificate authentication.
+- Local IPC is token-authenticated: the daemon generates a random 32-byte token at every start and stores it with owner-only permissions next to the IPC socket; every CLI request must carry it, and requests with a missing or wrong token are rejected. On Unix the channel is a Unix domain socket; on Windows it is an authenticated localhost TCP port (`127.0.0.1:5252`), not a named pipe.
 - Pairing uses a one-shot six-digit code valid for three minutes; five bad attempts lock it for 60 seconds.
 - The joining side trusts the host certificate on first use and prints its fingerprint for comparison; later connections pin the saved fingerprint.
 - Unknown fingerprints cannot connect.

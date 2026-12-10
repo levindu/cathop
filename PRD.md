@@ -194,10 +194,14 @@ event. There is no second daemon instance and no daemon prompt.
 
 ## 11. IPC Rules
 
-- IPC carries `FrontendRequest` (Sync/Invite/Pair/Peers/Unpair/Status) and
-  `FrontendEvent` (Sync/Invited/PeerAdded/PeerRemoved/Peers/Status/Error).
+- IPC carries `FrontendRequest` (Invite/Pair/Peers/Unpair/Status) and
+  `FrontendEvent` (Invited/PeerAdded/PeerRemoved/Peers/Status/Error).
   `Invited` carries the full command, the six-digit code, the host fingerprint,
   and the time to live.
+- Every IPC request must carry the daemon's IPC auth token: a random 32-byte
+  value generated on each daemon start and stored with owner-only permissions
+  next to the IPC socket. A request with a missing or wrong token is answered
+  with an `Error` event and otherwise ignored.
 - The daemon broadcasts events to every connected client; the CLI ignores
   events that answer a different request and errors always answer the in-flight
   request.
@@ -212,8 +216,9 @@ The workspace has four crates:
   and service loop.
 - **`cathop-clipboard`** — platform clipboard monitor/emulation,
   frontmost-application detection, and suppression checks.
-- **`cathop-ipc`** — the local IPC request/event protocol and Unix/named-pipe
-  transport used by the CLI.
+- **`cathop-ipc`** — the token-authenticated local IPC request/event protocol
+  and transport used by the CLI (Unix domain socket; localhost TCP on
+  Windows).
 - **`cathop-proto`** — the TLS-over-TCP payload codec, event enum, and
   protocol magic.
 
