@@ -104,10 +104,15 @@ impl From<cathop_proto::ProtocolError> for ConnectError {
 }
 
 /// A live outbound session. Writes go through a channel drained by the
-/// session's writer task so the read side can run concurrently.
+/// session's writer task so the read side can run concurrently, and the
+/// reader task's handle is kept so an external drop (keepalive timeout)
+/// can stop it: the reader owns the TLS read half, and a peer that never
+/// closes would otherwise keep the socket open forever after the cached
+/// session is gone.
 #[derive(Clone)]
 struct OutboundConn {
     write: UnboundedSender<Vec<u8>>,
+    reader: Rc<tokio::task::JoinHandle<()>>,
 }
 
 #[derive(Clone)]
@@ -205,13 +210,16 @@ impl CathopConnection {
         // Reader task: keeps the keepalive state fresh and detects a
         // peer that went away (read EOF breaks the loop below).
         let reader = self.clone();
-        tokio::task::spawn_local(async move {
+        let reader_handle = tokio::task::spawn_local(async move {
             reader.read_loop(handle, read_half).await;
         });
-        self.conns
-            .lock()
-            .await
-            .insert(handle, OutboundConn { write: write_tx });
+        self.conns.lock().await.insert(
+            handle,
+            OutboundConn {
+                write: write_tx,
+                reader: Rc::new(reader_handle),
+            },
+        );
         self.keepalive
             .borrow_mut()
             .insert(handle, KeepaliveState::default());
@@ -250,9 +258,23 @@ impl CathopConnection {
     }
 
     /// Drops a cached session so the next clipboard send re-dials the
-    /// peer, and flips its runtime back to disconnected.
+    /// peer, and flips its runtime back to disconnected. Called either
+    /// from the reader task itself (peer EOF) or from the keepalive
+    /// timeout; in the latter case the reader task is aborted because
+    /// it owns the read half and a peer that never closes would keep
+    /// the socket open after the session is logically gone.
     async fn drop_session(&self, handle: PeerHandle) {
-        self.conns.lock().await.remove(&handle);
+        let reader = {
+            let mut conns = self.conns.lock().await;
+            conns
+                .remove(&handle)
+                .map(|OutboundConn { reader, .. }| reader)
+        };
+        if let Some(reader) = reader {
+            // Aborting a task that is already finishing (reader-initiated
+            // drop) is a no-op.
+            reader.abort();
+        }
         self.keepalive.borrow_mut().remove(&handle);
         self.peers.clear_runtime(handle);
     }
@@ -310,11 +332,28 @@ impl CathopConnection {
     }
 
     pub async fn remove(&self, handle: PeerHandle) {
-        self.conns.lock().await.remove(&handle);
+        let reader = {
+            let mut conns = self.conns.lock().await;
+            conns
+                .remove(&handle)
+                .map(|OutboundConn { reader, .. }| reader)
+        };
+        if let Some(reader) = reader {
+            reader.abort();
+        }
         self.keepalive.borrow_mut().remove(&handle);
     }
     pub async fn terminate(&self) {
-        self.conns.lock().await.clear();
+        let readers: Vec<_> = {
+            let mut conns = self.conns.lock().await;
+            conns
+                .drain()
+                .map(|(_, OutboundConn { reader, .. })| reader)
+                .collect()
+        };
+        for reader in readers {
+            reader.abort();
+        }
         self.keepalive.borrow_mut().clear();
     }
 }
@@ -374,5 +413,65 @@ mod tests {
         assert!(log.should_warn(7, start + SEND_FAILURE_WARN_COOLDOWN));
         // Another peer has its own window.
         assert!(log.should_warn(8, start + Duration::from_secs(1)));
+    }
+
+    /// A keepalive-timeout drop must stop the reader task that owns the
+    /// TLS read half: a peer that never closes (old builds) would
+    /// otherwise keep the socket open after the session is logically
+    /// gone. The reader here parks forever, standing in for `read_frame`
+    /// on a connection whose peer sends nothing.
+    #[tokio::test(flavor = "current_thread")]
+    async fn keepalive_drop_aborts_the_parked_reader_task() {
+        let peers = std::rc::Rc::new(crate::peer_manager::PeerManager::new());
+        let handle = peers.add_peer(cathop_ipc::PeerRecord {
+            id: "192.168.1.20:4252".to_owned(),
+            fingerprint: "ab".repeat(32),
+            clipboard_send: true,
+        });
+        let conn = super::CathopConnection::new(vec![], peers.clone());
+
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async move {
+                let reader = tokio::task::spawn_local(async {
+                    futures::future::pending::<()>().await;
+                });
+                let reader = std::rc::Rc::new(reader);
+                conn.conns.lock().await.insert(
+                    handle,
+                    super::OutboundConn {
+                        write: orphan_channel(),
+                        reader: reader.clone(),
+                    },
+                );
+                conn.keepalive
+                    .borrow_mut()
+                    .insert(handle, KeepaliveState::default());
+                conn.peers
+                    .set_runtime(handle, "192.168.1.20:4252".parse().unwrap());
+
+                // The keepalive timeout path: the peer never Pongs, so the
+                // tick decides the session is dead and drops it.
+                conn.drop_session(handle).await;
+
+                // Give the runtime a chance to process the abort.
+                tokio::task::yield_now().await;
+                assert!(
+                    reader.is_finished(),
+                    "reader task must be aborted when the session is dropped"
+                );
+                // The session is really gone: next send re-dials.
+                assert!(conn.conns.lock().await.get(&handle).is_none());
+                assert!(!peers.peer(handle).unwrap().1.connected);
+            })
+            .await;
+    }
+
+    /// An unbounded channel sender whose receiver is dropped: stands in
+    /// for the writer-task channel of a live session.
+    fn orphan_channel() -> tokio::sync::mpsc::UnboundedSender<Vec<u8>> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        drop(rx);
+        tx
     }
 }
