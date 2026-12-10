@@ -553,7 +553,7 @@ impl Service {
             targets.len()
         );
         for handle in targets {
-            let Some((peer, runtime)) = self.peers.peer(handle) else {
+            let Some((peer, _)) = self.peers.peer(handle) else {
                 continue;
             };
             let peer_id = peer.id.clone();
@@ -562,13 +562,8 @@ impl Service {
                 content: content.clone(),
             };
             let connection = self.connection.clone();
-            let peers = self.peers.clone();
             tokio::task::spawn_local(async move {
-                if let Err(e) =
-                    Self::send_to_peer(connection, peers, handle, runtime.active_addr, event).await
-                {
-                    log::debug!("clipboard send to {peer_id} failed: {e}");
-                }
+                Self::send_to_peer(connection, handle, peer_id, event).await;
             });
         }
     }
@@ -594,7 +589,7 @@ impl Service {
         }
         self.recent_forwarded.insert(key, Instant::now());
         for handle in self.peers.clipboard_send_targets() {
-            let Some((peer, runtime)) = self.peers.peer(handle) else {
+            let Some((peer, _)) = self.peers.peer(handle) else {
                 continue;
             };
             if peer.fingerprint == from_fingerprint {
@@ -606,36 +601,26 @@ impl Service {
                 content: content.clone(),
             };
             let connection = self.connection.clone();
-            let peers = self.peers.clone();
             tokio::task::spawn_local(async move {
-                if let Err(e) =
-                    Self::send_to_peer(connection, peers, handle, runtime.active_addr, event).await
-                {
-                    log::debug!("clipboard send to {peer_id} failed: {e}");
-                }
+                Self::send_to_peer(connection, handle, peer_id, event).await;
             });
         }
     }
 
     /// Sends on owned, `Rc`-backed state so the future can be spawned on the
-    /// daemon's `LocalSet` without borrowing the service loop.
+    /// daemon's `LocalSet` without borrowing the service loop. Failures are
+    /// logged here (throttled per peer) because the spawn site has nothing to
+    /// do with the error, and a silently dropped frame is how a sync outage
+    /// stays invisible.
     async fn send_to_peer(
         connection: CathopConnection,
-        peers: Rc<PeerManager>,
         handle: PeerHandle,
-        addr: Option<SocketAddr>,
+        peer_id: String,
         event: ProtoEvent,
-    ) -> Result<(), String> {
-        connection
-            .send(handle, event)
-            .await
-            .map_err(|e| e.to_string())?;
-        // Record which endpoint actually carried the frame so later
-        // fan-out prefers it over a name that may resolve differently.
-        if let Some(addr) = addr {
-            peers.set_runtime(handle, addr);
+    ) {
+        if let Err(e) = connection.send(handle, event).await {
+            connection.note_send_failure(handle, &peer_id, &e.to_string());
         }
-        Ok(())
     }
 }
 

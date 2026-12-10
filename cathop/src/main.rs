@@ -71,7 +71,11 @@ where
         .enable_io()
         .enable_time()
         .build()?;
-    Ok(runtime.block_on(LocalSet::new().run_until(f))?)
+    let result = runtime.block_on(LocalSet::new().run_until(f));
+    // Dropping a runtime waits for its blocking tasks by default, so one
+    // stuck clipboard read would make SIGTERM hang instead of exiting.
+    runtime.shutdown_timeout(std::time::Duration::from_secs(1));
+    Ok(result?)
 }
 
 async fn run_service(config: StartupConfig) -> Result<(), ServiceError> {

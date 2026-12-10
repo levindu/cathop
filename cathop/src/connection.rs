@@ -1,7 +1,9 @@
 use std::{
+    cell::RefCell,
     collections::HashMap,
     net::{SocketAddr, ToSocketAddrs},
     rc::Rc,
+    time::{Duration, Instant},
 };
 
 use cathop_proto::{ProtoEvent, encode_frame, read_frame};
@@ -17,6 +19,31 @@ use crate::{
 };
 
 type Session = TlsStream<TcpStream>;
+
+/// How long repeated outbound failures for one peer are suppressed.
+/// A sleeping or unpaired peer fails on every clipboard copy; warning
+/// once a minute keeps the cause visible without flooding the log.
+const SEND_FAILURE_WARN_COOLDOWN: Duration = Duration::from_secs(60);
+
+/// Rate limiter for dial/send failures. The first failure is always
+/// reported; later ones for the same peer wait out the cooldown.
+#[derive(Default)]
+struct SendFailureLog {
+    last_warned: HashMap<PeerHandle, Instant>,
+}
+
+impl SendFailureLog {
+    fn should_warn(&mut self, handle: PeerHandle, now: Instant) -> bool {
+        let due = self
+            .last_warned
+            .get(&handle)
+            .is_none_or(|at| now.duration_since(*at) >= SEND_FAILURE_WARN_COOLDOWN);
+        if due {
+            self.last_warned.insert(handle, now);
+        }
+        due
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum ConnectError {
@@ -41,6 +68,7 @@ pub struct CathopConnection {
     cert: Vec<u8>,
     conns: Rc<tokio::sync::Mutex<HashMap<PeerHandle, Session>>>,
     peers: Rc<PeerManager>,
+    failures: Rc<RefCell<SendFailureLog>>,
 }
 
 impl CathopConnection {
@@ -49,6 +77,21 @@ impl CathopConnection {
             cert,
             conns: Rc::new(tokio::sync::Mutex::new(HashMap::new())),
             peers,
+            failures: Rc::new(RefCell::new(SendFailureLog::default())),
+        }
+    }
+
+    /// Report a failed send for `peer_id`, at most once per cooldown so
+    /// an offline peer cannot flood the log on every clipboard copy.
+    pub fn note_send_failure(&self, handle: PeerHandle, peer_id: &str, error: &str) {
+        if self
+            .failures
+            .borrow_mut()
+            .should_warn(handle, Instant::now())
+        {
+            log::warn!("clipboard send to {peer_id} failed: {error}");
+        } else {
+            log::debug!("clipboard send to {peer_id} failed: {error}");
         }
     }
 
@@ -99,6 +142,9 @@ impl CathopConnection {
             }
         }
         self.conns.lock().await.insert(handle, conn);
+        // The peer is reachable at this endpoint; record it so `status`
+        // can report the live session and later fan-out can reuse it.
+        self.peers.set_runtime(handle, endpoint);
         Ok(())
     }
 
@@ -136,4 +182,25 @@ fn resolve_endpoint(id: &str) -> Option<SocketAddr> {
         .to_socket_addrs()
         .ok()?
         .find(|addr| addr.is_ipv4())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SEND_FAILURE_WARN_COOLDOWN, SendFailureLog};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn send_failure_warns_once_per_cooldown_per_peer() {
+        let start = Instant::now();
+        let mut log = SendFailureLog::default();
+        assert!(log.should_warn(7, start));
+        assert!(!log.should_warn(7, start + Duration::from_secs(1)));
+        assert!(!log.should_warn(
+            7,
+            start + SEND_FAILURE_WARN_COOLDOWN - Duration::from_millis(1)
+        ));
+        assert!(log.should_warn(7, start + SEND_FAILURE_WARN_COOLDOWN));
+        // Another peer has its own window.
+        assert!(log.should_warn(8, start + Duration::from_secs(1)));
+    }
 }

@@ -2,6 +2,7 @@ use arboard::Clipboard;
 use cathop_ipc::AppIdent;
 use cathop_proto::ClipboardEvent;
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{self, Receiver, Sender};
@@ -17,6 +18,44 @@ use thiserror::Error;
 /// `Add/RemoveSuppressedApp` requests take effect immediately on
 /// the next clipboard poll.
 pub type SuppressionList = Arc<Mutex<HashSet<AppIdent>>>;
+
+/// A single clipboard read must not outlive this. A Wayland data-transfer
+/// pipe can stay open forever when the clipboard owner disappears, and the
+/// poll loop awaits each read inline, so an unbounded wait would silently
+/// stop clipboard sync until the daemon is restarted.
+const POLL_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Await `poll` for at most `timeout`, returning its output or `None` when
+/// it did not finish. Extracted so the bounded-wait contract is testable
+/// without a live compositor.
+async fn bounded_poll<F, T>(timeout: Duration, poll: F) -> Option<T>
+where
+    F: std::future::Future<Output = T>,
+{
+    tokio::time::timeout(timeout, poll).await.ok()
+}
+
+/// A read that timed out keeps running, because a blocking call cannot be
+/// cancelled. Cap how many may pile up: past this, the loop skips ticks
+/// instead of spawning a thread every 500 ms forever.
+const MAX_IN_FLIGHT_READS: usize = 4;
+
+/// Whether another clipboard read may be started with `in_flight` reads
+/// already outstanding.
+fn can_start_poll(in_flight: usize) -> bool {
+    in_flight < MAX_IN_FLIGHT_READS
+}
+
+/// Decrements the in-flight counter when a blocking read finishes, however
+/// it finishes. Dropped by the read itself, so a timed-out read that is
+/// still running keeps its slot until the underlying call returns.
+struct InFlightGuard(Arc<AtomicUsize>);
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 /// Errors constructing a [`ClipboardMonitor`].
 #[derive(Debug, Error)]
@@ -61,6 +100,7 @@ impl ClipboardMonitor {
         let enabled_clone = enabled.clone();
         let event_tx_clone = event_tx.clone();
         let suppression_clone = suppression.clone();
+        let in_flight = Arc::new(AtomicUsize::new(0));
 
         // Spawn monitoring task. Cadence: 100 ms on macOS (cheap
         // because `pasteboard_change_count_advanced` short-circuits
@@ -107,106 +147,138 @@ impl ClipboardMonitor {
                 let event_tx_clone2 = event_tx_clone.clone();
                 let suppression_clone2 = suppression_clone.clone();
 
-                let _ = spawn_blocking(move || {
-                    // Create clipboard instance
-                    let mut clipboard = match Clipboard::new() {
-                        Ok(c) => c,
-                        Err(e) => {
-                            log::debug!("Failed to create clipboard: {e}");
-                            return;
-                        }
-                    };
-
-                    // Get current clipboard text
-                    let current_text = match clipboard.get_text() {
-                        Ok(text) => {
-                            log::trace!("Clipboard text read: {} bytes", text.len());
-                            text
-                        }
-                        Err(e) => {
-                            // Clipboard might be empty or contain non-text data
-                            log::trace!("Failed to get clipboard text: {e}");
-                            return;
-                        }
-                    };
-
-                    // Check if content changed
-                    let mut last_content = last_content_clone2.lock().unwrap();
-                    let mut last_change = last_change_clone2.lock().unwrap();
-
-                    let last_change_elapsed = last_change.map(|t| t.elapsed());
-                    // App-source suppression. Frontmost-app lookup
-                    // and the macOS concealed-pasteboard probe both
-                    // run only after we've decided the content
-                    // actually changed (see PollDecision::classify).
-                    // Pre-compute the inputs here so the classifier
-                    // stays a pure function.
-                    let needs_decision = PollDecision::content_might_emit(
-                        &current_text,
-                        last_content.as_deref(),
-                        last_change_elapsed,
+                // A read that timed out is still holding its thread. Keep
+                // polling so a fresh connection can still see the
+                // clipboard, but stop adding stuck reads to the pile.
+                if !can_start_poll(in_flight.load(Ordering::Relaxed)) {
+                    log::warn!(
+                        "{MAX_IN_FLIGHT_READS} clipboard reads are still outstanding; skipping this tick"
                     );
-                    let (concealed, suppressed) = if needs_decision {
-                        let concealed = is_concealed_clipboard();
-                        let suppressed = if concealed {
-                            None
-                        } else {
-                            is_suppressed(&suppression_clone2)
+                    continue;
+                }
+                in_flight.fetch_add(1, Ordering::Relaxed);
+                let guard = InFlightGuard(in_flight.clone());
+
+                if bounded_poll(
+                    POLL_TIMEOUT,
+                    spawn_blocking(move || {
+                        let _guard = guard;
+                        // Create clipboard instance
+                        let mut clipboard = match Clipboard::new() {
+                            Ok(c) => c,
+                            Err(e) => {
+                                log::debug!("Failed to create clipboard: {e}");
+                                return;
+                            }
                         };
-                        (concealed, suppressed)
-                    } else {
-                        (false, None)
-                    };
-                    let decision = PollDecision::classify(
-                        &current_text,
-                        last_content.as_deref(),
-                        last_change_elapsed,
-                        concealed,
-                        suppressed.is_some(),
-                    );
-                    // Always advance `last_content` after a state-
-                    // changing decision (Suppressed or Emit),
-                    // regardless of which suppression branch
-                    // fired. The earlier "blind to suppressed
-                    // value" approach left `last_content` at the
-                    // previous emitted value, which made every
-                    // subsequent 500ms poll see the SAME
-                    // suppressed content as "changed" and re-run
-                    // the suppression check. Any focus shift
-                    // between polls (user alt-tabs after copying
-                    // a password) would then find a non-
-                    // suppressed frontmost and leak the password.
-                    // PollDecision::advances_state pins this
-                    // contract — see the unit tests at the
-                    // bottom of this file.
-                    if decision.advances_state() {
-                        *last_content = Some(current_text.clone());
-                        *last_change = Some(Instant::now());
-                    }
-                    match decision {
-                        PollDecision::Unchanged => {}
-                        PollDecision::Debounced => {
-                            log::trace!("Clipboard changed but debounced (too recent)");
+
+                        // Get current clipboard text
+                        let current_text = match clipboard.get_text() {
+                            Ok(text) => {
+                                log::trace!("Clipboard text read: {} bytes", text.len());
+                                text
+                            }
+                            Err(e) => {
+                                // Clipboard might be empty or contain non-text data
+                                log::trace!("Failed to get clipboard text: {e}");
+                                return;
+                            }
+                        };
+
+                        // Check if content changed
+                        let mut last_content = last_content_clone2.lock().unwrap();
+                        let mut last_change = last_change_clone2.lock().unwrap();
+
+                        let last_change_elapsed = last_change.map(|t| t.elapsed());
+                        // App-source suppression. Frontmost-app lookup
+                        // and the macOS concealed-pasteboard probe both
+                        // run only after we've decided the content
+                        // actually changed (see PollDecision::classify).
+                        // Pre-compute the inputs here so the classifier
+                        // stays a pure function.
+                        let needs_decision = PollDecision::content_might_emit(
+                            &current_text,
+                            last_content.as_deref(),
+                            last_change_elapsed,
+                        );
+                        let (concealed, suppressed) = if needs_decision {
+                            let concealed = is_concealed_clipboard();
+                            let suppressed = if concealed {
+                                None
+                            } else {
+                                is_suppressed(&suppression_clone2)
+                            };
+                            (concealed, suppressed)
+                        } else {
+                            (false, None)
+                        };
+                        let decision = PollDecision::classify(
+                            &current_text,
+                            last_content.as_deref(),
+                            last_change_elapsed,
+                            concealed,
+                            suppressed.is_some(),
+                        );
+                        // Always advance `last_content` after a state-
+                        // changing decision (Suppressed or Emit),
+                        // regardless of which suppression branch
+                        // fired. The earlier "blind to suppressed
+                        // value" approach left `last_content` at the
+                        // previous emitted value, which made every
+                        // subsequent 500ms poll see the SAME
+                        // suppressed content as "changed" and re-run
+                        // the suppression check. Any focus shift
+                        // between polls (user alt-tabs after copying
+                        // a password) would then find a non-
+                        // suppressed frontmost and leak the password.
+                        // PollDecision::advances_state pins this
+                        // contract — see the unit tests at the
+                        // bottom of this file.
+                        if decision.advances_state() {
+                            *last_content = Some(current_text.clone());
+                            *last_change = Some(Instant::now());
                         }
-                        PollDecision::Suppressed if concealed => {
-                            log::debug!("clipboard change suppressed (concealed pasteboard type)");
-                        }
-                        PollDecision::Suppressed => {
-                            if let Some(app) = suppressed.as_ref() {
+                        match decision {
+                            PollDecision::Unchanged => {}
+                            PollDecision::Debounced => {
+                                log::trace!("Clipboard changed but debounced (too recent)");
+                            }
+                            PollDecision::Suppressed if concealed => {
                                 log::debug!(
-                                    "clipboard change suppressed (frontmost app `{}`)",
-                                    app.label()
+                                    "clipboard change suppressed (concealed pasteboard type)"
                                 );
                             }
+                            PollDecision::Suppressed => {
+                                if let Some(app) = suppressed.as_ref() {
+                                    log::debug!(
+                                        "clipboard change suppressed (frontmost app `{}`)",
+                                        app.label()
+                                    );
+                                }
+                            }
+                            PollDecision::Emit => {
+                                log::info!(
+                                    "Clipboard changed, length: {} bytes",
+                                    current_text.len()
+                                );
+                                let event = ClipboardEvent::Text(current_text);
+                                let _ = event_tx_clone2.blocking_send(event);
+                            }
                         }
-                        PollDecision::Emit => {
-                            log::info!("Clipboard changed, length: {} bytes", current_text.len());
-                            let event = ClipboardEvent::Text(current_text);
-                            let _ = event_tx_clone2.blocking_send(event);
-                        }
-                    }
-                })
-                .await;
+                    }),
+                )
+                .await
+                .is_none()
+                {
+                    // The blocking read is left behind: a Wayland
+                    // data-transfer pipe can stay open forever when the
+                    // clipboard source goes away, and Rust cannot cancel
+                    // a blocking call. Skip this tick and keep polling so
+                    // one stuck read cannot stop clipboard sync forever.
+                    log::warn!(
+                        "clipboard poll did not finish within {POLL_TIMEOUT:?}; skipping this tick"
+                    );
+                }
             }
         });
 
@@ -534,5 +606,41 @@ mod tests {
             Some(Duration::from_secs(1))
         ));
         assert!(PollDecision::content_might_emit("new", None, None));
+    }
+
+    /// The poll loop must never wait on a stuck blocking read forever:
+    /// that is exactly how a Wayland pipe left open by a vanished
+    /// clipboard owner stopped sync until the daemon was restarted.
+    #[tokio::test]
+    async fn bounded_poll_gives_up_on_a_stuck_read() {
+        let stalled = std::future::pending::<()>();
+        assert_eq!(bounded_poll(Duration::from_millis(10), stalled).await, None);
+    }
+
+    #[tokio::test]
+    async fn bounded_poll_returns_a_finished_read() {
+        assert_eq!(
+            bounded_poll(Duration::from_secs(5), async { 7 }).await,
+            Some(7)
+        );
+    }
+
+    /// Stuck reads must not be allowed to pile up one thread per tick.
+    #[test]
+    fn poll_starts_are_capped_while_reads_are_outstanding() {
+        assert!(can_start_poll(0));
+        assert!(can_start_poll(MAX_IN_FLIGHT_READS - 1));
+        assert!(!can_start_poll(MAX_IN_FLIGHT_READS));
+    }
+
+    #[test]
+    fn in_flight_guard_releases_its_slot_on_drop() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        counter.fetch_add(1, Ordering::Relaxed);
+        {
+            let _guard = InFlightGuard(counter.clone());
+            assert_eq!(counter.load(Ordering::Relaxed), 1);
+        }
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
     }
 }
