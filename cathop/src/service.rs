@@ -396,9 +396,6 @@ impl Service {
             ListenEvent::Accept {
                 addr, fingerprint, ..
             } => self.handle_peer_accept(addr, fingerprint).await,
-            ListenEvent::Rejected { fingerprint } => {
-                log::debug!("peer connection event for {fingerprint}");
-            }
             _ => {}
         }
     }

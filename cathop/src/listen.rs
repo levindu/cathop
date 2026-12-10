@@ -3,17 +3,17 @@ use futures::{Stream, StreamExt};
 use local_channel::mpsc::{Receiver, Sender, channel};
 use std::{
     cell::Cell,
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet},
     net::{IpAddr, SocketAddr},
     rc::Rc,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
 };
 use thiserror::Error;
-use tokio::io::AsyncWriteExt;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::{AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpListener;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::{JoinHandle, spawn_local};
 use tokio_rustls::TlsAcceptor;
@@ -85,8 +85,6 @@ pub(crate) enum ListenEvent {
         addr: SocketAddr,
         _session: ListenerSession,
     },
-    #[allow(dead_code)]
-    Rejected { fingerprint: String },
     Pairing {
         addr: SocketAddr,
         session: ListenerSession,
@@ -154,7 +152,6 @@ impl CathopListener {
         peer_store: Arc<PeerStore>,
     ) -> Result<Self, ListenerCreationError> {
         let (listen_tx, listen_rx) = channel();
-        let connection_attempts: Arc<Mutex<VecDeque<String>>> = Default::default();
         let pairing_open = Arc::new(AtomicBool::new(false));
         let authorized = peer_store.clone();
         let allow_unknown = pairing_open.clone();
@@ -170,9 +167,8 @@ impl CathopListener {
             .map_err(ListenerCreationError::Io)?;
         let config = ServerConfig::builder()
             .with_client_cert_verifier(Arc::new(FingerprintVerifier {
-                authorized,
+                authorized: authorized.clone(),
                 allow_unknown,
-                connection_attempts: connection_attempts.clone(),
             }))
             .with_single_cert(certs, key.into())?;
         let acceptor = TlsAcceptor::from(Arc::new(config));
@@ -191,7 +187,7 @@ impl CathopListener {
                     listen_tx.clone(),
                     conns.clone(),
                     sessions.clone(),
-                    connection_attempts.clone(),
+                    authorized.clone(),
                 );
                 listeners.insert(*ip, ListenerSlot { accept_task: t });
                 bound += 1;
@@ -207,7 +203,7 @@ impl CathopListener {
                     listen_tx.clone(),
                     conns.clone(),
                     sessions.clone(),
-                    connection_attempts.clone(),
+                    authorized.clone(),
                 );
                 listeners.insert(fb, ListenerSlot { accept_task: t });
                 log::info!("listening for TCP on {fb}:{port} (fallback)");
@@ -220,7 +216,7 @@ impl CathopListener {
             listen_tx.clone(),
             conns.clone(),
             sessions.clone(),
-            connection_attempts,
+            authorized,
         );
         Ok(Self {
             conns,
@@ -272,7 +268,6 @@ fn listen_event_is_current(s: &ListenerSessions, e: &ListenEvent) -> bool {
         | ListenEvent::Accept { addr, session, .. }
         | ListenEvent::Pairing { addr, session, .. } => s.is_current(*addr, *session),
         ListenEvent::Disconnected { addr, .. } => s.current.borrow().get(addr).is_none(),
-        ListenEvent::Rejected { .. } => true,
     }
 }
 
@@ -306,7 +301,7 @@ fn spawn_accept_task(
     tx: Sender<ListenEvent>,
     conns: Rc<AsyncMutex<HashMap<SocketAddr, AcceptedConnection>>>,
     sessions: ListenerSessions,
-    _ca: Arc<Mutex<VecDeque<String>>>,
+    authorized: Arc<PeerStore>,
 ) -> JoinHandle<()> {
     spawn_local(async move {
         loop {
@@ -327,6 +322,7 @@ fn spawn_accept_task(
                     let t = tx.clone();
                     let s = sessions.clone();
                     let cn = conns.clone();
+                    let auth = authorized.clone();
                     spawn_local(async move {
                         let conn = match a.accept(stream).await {
                             Ok(c) => c,
@@ -358,7 +354,7 @@ fn spawn_accept_task(
                             }
                         });
                         drop(write_handle);
-                        read_loop(read_half, addr, session, t, s, cn, fp).await;
+                        read_loop(read_half, addr, session, t, s, cn, fp, auth).await;
                     });
                 }
                 Err(e) => log::warn!("accept: {e}"),
@@ -374,7 +370,7 @@ fn spawn_supervisor_task(
     tx: Sender<ListenEvent>,
     conns: Rc<AsyncMutex<HashMap<SocketAddr, AcceptedConnection>>>,
     sessions: ListenerSessions,
-    ca: Arc<Mutex<VecDeque<String>>>,
+    authorized: Arc<PeerStore>,
 ) -> JoinHandle<()> {
     spawn_local(async move {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
@@ -399,7 +395,7 @@ fn spawn_supervisor_task(
                             tx.clone(),
                             conns.clone(),
                             sessions.clone(),
-                            ca.clone(),
+                            authorized.clone(),
                         );
                         slot.insert(ListenerSlot { accept_task: t });
                     }
@@ -409,15 +405,19 @@ fn spawn_supervisor_task(
     })
 }
 
-async fn read_loop(
-    mut conn: tokio::io::ReadHalf<tokio_rustls::server::TlsStream<TcpStream>>,
+#[allow(clippy::too_many_arguments)]
+async fn read_loop<T>(
+    mut conn: tokio::io::ReadHalf<tokio_rustls::server::TlsStream<T>>,
     addr: SocketAddr,
     session: ListenerSession,
     tx: Sender<ListenEvent>,
     sessions: ListenerSessions,
     conns: Rc<AsyncMutex<HashMap<SocketAddr, AcceptedConnection>>>,
     peer_fingerprint: String,
-) {
+    authorized: Arc<PeerStore>,
+) where
+    T: tokio::io::AsyncRead + AsyncWrite + Unpin,
+{
     let hello_ok = Rc::new(Cell::new(false));
     loop {
         let frame = match read_frame(&mut conn).await {
@@ -426,6 +426,15 @@ async fn read_loop(
         };
         if !sessions.is_current(addr, session) {
             break;
+        }
+        // A completed TLS handshake plus an open invite window is not
+        // authorization to send application frames: an unknown peer may
+        // only pair. Anything else is dropped on the floor.
+        if !matches!(frame, ProtoEvent::PairRequest { .. })
+            && !authorized.is_authorized(&peer_fingerprint)
+        {
+            log::warn!("dropping unauthorized frame from {addr}: {frame}");
+            continue;
         }
         match frame {
             ProtoEvent::PairRequest { .. } => {
@@ -475,16 +484,31 @@ async fn read_loop(
     }
     log::info!("tcp client disconnected {addr}");
     sessions.remove_if_current(addr, session);
+    drop_connection(&conns, addr, session).await;
     let _ = tx.send(ListenEvent::Disconnected {
         addr,
         _session: session,
     });
 }
 
+/// Remove the `conns` entry for `addr` when it still belongs to `session`
+/// (a newer connection from the same address must not be evicted) and
+/// drop the writer sender so the writer task ends and the TLS stream
+/// closes instead of lingering in CLOSE-WAIT.
+async fn drop_connection(
+    conns: &Rc<AsyncMutex<HashMap<SocketAddr, AcceptedConnection>>>,
+    addr: SocketAddr,
+    session: ListenerSession,
+) {
+    let mut map = conns.lock().await;
+    if matches!(map.get(&addr), Some(entry) if entry.session == session) {
+        map.remove(&addr);
+    }
+}
+
 struct FingerprintVerifier {
     authorized: Arc<PeerStore>,
     allow_unknown: Arc<AtomicBool>,
-    connection_attempts: Arc<Mutex<VecDeque<String>>>,
 }
 
 impl std::fmt::Debug for FingerprintVerifier {
@@ -508,28 +532,40 @@ impl tokio_rustls::rustls::client::danger::ServerCertVerifier for FingerprintVer
     }
     fn verify_tls12_signature(
         &self,
-        _: &[u8],
-        _: &CertificateDer<'_>,
-        _: &tokio_rustls::rustls::DigitallySignedStruct,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &tokio_rustls::rustls::DigitallySignedStruct,
     ) -> Result<
         tokio_rustls::rustls::client::danger::HandshakeSignatureValid,
         tokio_rustls::rustls::Error,
     > {
-        Ok(tokio_rustls::rustls::client::danger::HandshakeSignatureValid::assertion())
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+        )
     }
     fn verify_tls13_signature(
         &self,
-        _: &[u8],
-        _: &CertificateDer<'_>,
-        _: &tokio_rustls::rustls::DigitallySignedStruct,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &tokio_rustls::rustls::DigitallySignedStruct,
     ) -> Result<
         tokio_rustls::rustls::client::danger::HandshakeSignatureValid,
         tokio_rustls::rustls::Error,
     > {
-        Ok(tokio_rustls::rustls::client::danger::HandshakeSignatureValid::assertion())
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+        )
     }
     fn supported_verify_schemes(&self) -> Vec<tokio_rustls::rustls::SignatureScheme> {
-        crate::pairing_transport::supported_signature_schemes()
+        rustls::crypto::ring::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
     }
 }
 
@@ -554,7 +590,6 @@ impl tokio_rustls::rustls::server::danger::ClientCertVerifier for FingerprintVer
         if self.authorized.is_authorized(&fp) || self.allow_unknown.load(Ordering::Relaxed) {
             Ok(tokio_rustls::rustls::server::danger::ClientCertVerified::assertion())
         } else {
-            self.connection_attempts.lock().unwrap().push_back(fp);
             Err(tokio_rustls::rustls::Error::General(
                 "unauthorized fingerprint".into(),
             ))
@@ -562,27 +597,627 @@ impl tokio_rustls::rustls::server::danger::ClientCertVerifier for FingerprintVer
     }
     fn verify_tls12_signature(
         &self,
-        _: &[u8],
-        _: &CertificateDer<'_>,
-        _: &tokio_rustls::rustls::DigitallySignedStruct,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &tokio_rustls::rustls::DigitallySignedStruct,
     ) -> Result<
         tokio_rustls::rustls::client::danger::HandshakeSignatureValid,
         tokio_rustls::rustls::Error,
     > {
-        Ok(tokio_rustls::rustls::client::danger::HandshakeSignatureValid::assertion())
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+        )
     }
     fn verify_tls13_signature(
         &self,
-        _: &[u8],
-        _: &CertificateDer<'_>,
-        _: &tokio_rustls::rustls::DigitallySignedStruct,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &tokio_rustls::rustls::DigitallySignedStruct,
     ) -> Result<
         tokio_rustls::rustls::client::danger::HandshakeSignatureValid,
         tokio_rustls::rustls::Error,
     > {
-        Ok(tokio_rustls::rustls::client::danger::HandshakeSignatureValid::assertion())
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+        )
     }
     fn supported_verify_schemes(&self) -> Vec<tokio_rustls::rustls::SignatureScheme> {
-        crate::pairing_transport::supported_signature_schemes()
+        rustls::crypto::ring::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::PeerRecord;
+    use futures::FutureExt;
+    use std::time::Duration;
+    use tempfile::TempDir;
+    use tokio::io::DuplexStream;
+    use tokio_rustls::rustls::ClientConfig;
+    use tokio_rustls::rustls::client::danger::ServerCertVerifier;
+    use tokio_rustls::rustls::pki_types::{PrivateKeyDer, ServerName};
+    use tokio_rustls::{TlsAcceptor, TlsConnector};
+
+    /// A self-signed certificate plus PKCS#8 key, PEM-encoded in the same
+    /// concatenated shape `crypto::generate_key_and_cert` produces on disk.
+    fn test_cert() -> Vec<u8> {
+        let kp = rcgen::generate_simple_self_signed(vec!["ignored".to_string()])
+            .expect("generate test certificate");
+        format!("{}\n{}\n", kp.cert.pem(), kp.key_pair.serialize_pem()).into_bytes()
+    }
+
+    fn split_pem(pem: &[u8]) -> (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>) {
+        let certs = rustls_pemfile::certs(&mut &pem[..])
+            .collect::<Result<Vec<_>, _>>()
+            .expect("parse certificates");
+        let key = rustls_pemfile::pkcs8_private_keys(&mut &pem[..])
+            .next()
+            .expect("private key entry")
+            .expect("parse private key");
+        (certs, key.into())
+    }
+
+    /// rustls refuses to *build* a certificate/identity whose key does not
+    /// match the certificate (`InconsistentKeys`), so an attacker cannot
+    /// use `with_single_cert` / `with_client_auth_cert`. A hostile peer
+    /// can still put any certificate on the wire and sign with any key;
+    /// the test reproduces that with an explicit `CertifiedKey` resolver.
+    fn foreign_signer(key_pem: &[u8]) -> Arc<dyn rustls::sign::SigningKey> {
+        let (_, key) = split_pem(key_pem);
+        rustls::crypto::ring::default_provider()
+            .key_provider
+            .load_private_key(key)
+            .expect("load foreign signing key")
+    }
+
+    #[derive(Debug)]
+    struct FixedClientCert(Arc<rustls::sign::CertifiedKey>);
+
+    impl tokio_rustls::rustls::client::ResolvesClientCert for FixedClientCert {
+        fn resolve(
+            &self,
+            _: &[&[u8]],
+            _: &[rustls::SignatureScheme],
+        ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+            Some(self.0.clone())
+        }
+        fn has_certs(&self) -> bool {
+            true
+        }
+    }
+
+    #[derive(Debug)]
+    struct FixedServerCert(Arc<rustls::sign::CertifiedKey>);
+
+    impl tokio_rustls::rustls::server::ResolvesServerCert for FixedServerCert {
+        fn resolve(
+            &self,
+            _: tokio_rustls::rustls::server::ClientHello<'_>,
+        ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+            Some(self.0.clone())
+        }
+    }
+
+    /// Client that presents `cert_pem` but signs with `key_pem`.
+    fn attacker_client_config(cert_pem: &[u8], key_pem: &[u8]) -> Arc<ClientConfig> {
+        let (certs, _) = split_pem(cert_pem);
+        let id = Arc::new(rustls::sign::CertifiedKey::new(
+            certs,
+            foreign_signer(key_pem),
+        ));
+        Arc::new(
+            ClientConfig::builder()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCert))
+                .with_client_cert_resolver(Arc::new(FixedClientCert(id))),
+        )
+    }
+
+    /// Server that presents `cert_pem` but signs with `key_pem`.
+    fn attacker_server_config(
+        cert_pem: &[u8],
+        key_pem: &[u8],
+        verifier: Arc<FingerprintVerifier>,
+    ) -> Arc<ServerConfig> {
+        let (certs, _) = split_pem(cert_pem);
+        let id = Arc::new(rustls::sign::CertifiedKey::new(
+            certs,
+            foreign_signer(key_pem),
+        ));
+        Arc::new(
+            ServerConfig::builder()
+                .with_client_cert_verifier(verifier)
+                .with_cert_resolver(Arc::new(FixedServerCert(id))),
+        )
+    }
+
+    fn verifier(store: Arc<PeerStore>, allow_unknown: bool) -> Arc<FingerprintVerifier> {
+        Arc::new(FingerprintVerifier {
+            authorized: store,
+            allow_unknown: Arc::new(AtomicBool::new(allow_unknown)),
+        })
+    }
+
+    fn server_config_with_key(
+        cert_pem: &[u8],
+        key_pem: &[u8],
+        verifier: Arc<FingerprintVerifier>,
+    ) -> Arc<ServerConfig> {
+        let (certs, _) = split_pem(cert_pem);
+        let (_, key) = split_pem(key_pem);
+        Arc::new(
+            ServerConfig::builder()
+                .with_client_cert_verifier(verifier)
+                .with_single_cert(certs, key)
+                .expect("server config"),
+        )
+    }
+
+    fn server_config(server_cert: &[u8], verifier: Arc<FingerprintVerifier>) -> Arc<ServerConfig> {
+        server_config_with_key(server_cert, server_cert, verifier)
+    }
+
+    /// Test client that accepts any server certificate (production pins
+    /// the fingerprint after the handshake) but verifies handshake
+    /// signatures for real, exactly like the fixed verifiers do.
+    #[derive(Debug)]
+    struct AcceptAnyServerCert;
+
+    impl ServerCertVerifier for AcceptAnyServerCert {
+        fn verify_server_cert(
+            &self,
+            _: &CertificateDer<'_>,
+            _: &[CertificateDer<'_>],
+            _: &ServerName<'_>,
+            _: &[u8],
+            _: tokio_rustls::rustls::pki_types::UnixTime,
+        ) -> Result<
+            tokio_rustls::rustls::client::danger::ServerCertVerified,
+            tokio_rustls::rustls::Error,
+        > {
+            Ok(tokio_rustls::rustls::client::danger::ServerCertVerified::assertion())
+        }
+        fn verify_tls12_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &tokio_rustls::rustls::DigitallySignedStruct,
+        ) -> Result<
+            tokio_rustls::rustls::client::danger::HandshakeSignatureValid,
+            tokio_rustls::rustls::Error,
+        > {
+            rustls::crypto::verify_tls12_signature(
+                message,
+                cert,
+                dss,
+                &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            )
+        }
+        fn verify_tls13_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &tokio_rustls::rustls::DigitallySignedStruct,
+        ) -> Result<
+            tokio_rustls::rustls::client::danger::HandshakeSignatureValid,
+            tokio_rustls::rustls::Error,
+        > {
+            rustls::crypto::verify_tls13_signature(
+                message,
+                cert,
+                dss,
+                &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            )
+        }
+        fn supported_verify_schemes(&self) -> Vec<tokio_rustls::rustls::SignatureScheme> {
+            rustls::crypto::ring::default_provider()
+                .signature_verification_algorithms
+                .supported_schemes()
+        }
+    }
+
+    fn client_config_with_key(
+        certs: Vec<CertificateDer<'static>>,
+        key: PrivateKeyDer<'static>,
+        verifier: Arc<dyn ServerCertVerifier>,
+    ) -> Arc<ClientConfig> {
+        Arc::new(
+            ClientConfig::builder()
+                .dangerous()
+                .with_custom_certificate_verifier(verifier)
+                .with_client_auth_cert(certs, key)
+                .expect("client config"),
+        )
+    }
+
+    fn client_config_with_verifier(
+        client_cert: &[u8],
+        verifier: Arc<dyn ServerCertVerifier>,
+    ) -> Arc<ClientConfig> {
+        let (certs, key) = split_pem(client_cert);
+        client_config_with_key(certs, key, verifier)
+    }
+
+    fn client_config(client_cert: &[u8]) -> Arc<ClientConfig> {
+        client_config_with_verifier(client_cert, Arc::new(AcceptAnyServerCert))
+    }
+
+    type DuplexServerTls = tokio_rustls::server::TlsStream<DuplexStream>;
+    type DuplexClientTls = tokio_rustls::client::TlsStream<DuplexStream>;
+
+    /// Run a real in-process TLS handshake over `tokio::io::duplex`.
+    async fn handshake(
+        server: Arc<ServerConfig>,
+        client: Arc<ClientConfig>,
+    ) -> (
+        std::io::Result<DuplexServerTls>,
+        std::io::Result<DuplexClientTls>,
+    ) {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let acceptor = TlsAcceptor::from(server);
+        let connector = TlsConnector::from(client);
+        let name = ServerName::try_from("ignored".to_string()).expect("server name");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            futures::future::join(
+                acceptor.accept(server_io),
+                connector.connect(name, client_io),
+            )
+            .await
+        })
+        .await
+        .expect("TLS handshake hung")
+    }
+
+    fn empty_store() -> (TempDir, Arc<PeerStore>) {
+        let dir = TempDir::new().unwrap();
+        let store = Arc::new(PeerStore::load_or_create(dir.path().join("state.json")).unwrap());
+        (dir, store)
+    }
+
+    fn authorize(store: &PeerStore, cert_pem: &[u8]) -> String {
+        let fp = crypto::certificate_fingerprint(&cert_pem.to_vec());
+        store
+            .upsert_peer(PeerRecord {
+                id: "10.0.0.9:4252".to_owned(),
+                fingerprint: fp.clone(),
+                clipboard_send: true,
+            })
+            .expect("authorize peer");
+        fp
+    }
+
+    /// Finding 1(a): a trusted fingerprint proves nothing without the
+    /// matching private key. The server must verify the client's
+    /// CertificateVerify signature against the presented certificate.
+    #[tokio::test]
+    async fn trusted_fingerprint_with_foreign_private_key_is_rejected() {
+        let (_dir, store) = empty_store();
+        let trusted = test_cert();
+        authorize(&store, &trusted);
+        let server = server_config(&test_cert(), verifier(store.clone(), false));
+
+        // Control: the certificate with its own key completes the handshake.
+        let (s, c) = handshake(server.clone(), client_config(&trusted)).await;
+        assert!(
+            s.is_ok(),
+            "matching key must complete the handshake: {:?}",
+            s.err()
+        );
+        assert!(
+            c.is_ok(),
+            "client must complete the handshake: {:?}",
+            c.err()
+        );
+
+        // Attack: certificates are public, so an attacker presents the
+        // trusted certificate but signs with a different key pair.
+        let attacker = attacker_client_config(&trusted, &test_cert());
+        let (s, _) = handshake(server, attacker).await;
+        assert!(
+            s.is_err(),
+            "a trusted certificate signed by a foreign key must fail the handshake"
+        );
+    }
+
+    /// Finding 1(b): the mirror case — the client-side
+    /// `ServerCertVerifier` impl of `FingerprintVerifier` must reject a
+    /// server that presents the pinned certificate without its key.
+    #[tokio::test]
+    async fn fingerprint_verifier_client_side_rejects_server_without_its_key() {
+        let (_dir, store) = empty_store();
+        let pinned = test_cert();
+        // The client also presents this certificate to the server, so it
+        // must pass the server's authorization check; this test is about
+        // signature verification, not about the fingerprint gate.
+        authorize(&store, &pinned);
+
+        // Attacker server: pinned certificate, foreign key.
+        let server = attacker_server_config(&pinned, &test_cert(), verifier(store.clone(), false));
+        let client = client_config_with_verifier(&pinned, verifier(store.clone(), false));
+        let (s, _) = handshake(server, client).await;
+        assert!(
+            s.is_err(),
+            "a server presenting the pinned certificate without its key must fail"
+        );
+
+        // Honest server holds the pinned key.
+        let server = server_config(&pinned, verifier(store.clone(), false));
+        let client = client_config_with_verifier(&pinned, verifier(store, false));
+        let (s, c) = handshake(server, client).await;
+        assert!(
+            s.is_ok() && c.is_ok(),
+            "the pinned certificate with its own key must succeed: {:?} {:?}",
+            s.err(),
+            c.err()
+        );
+    }
+
+    struct ReadLoopOutcome {
+        events: Vec<ListenEvent>,
+        conns: Rc<AsyncMutex<HashMap<SocketAddr, AcceptedConnection>>>,
+        write_rx: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+        addr: SocketAddr,
+    }
+
+    /// Run `read_loop` against a real in-process TLS client. The harness
+    /// pre-inserts the `conns` entry exactly like `spawn_accept_task`
+    /// does, and holds the writer channel so the test can observe when
+    /// the map-held sender is dropped. The client writes `frames` and
+    /// then closes the connection, which ends `read_loop`.
+    async fn run_read_loop(
+        client_cert: &[u8],
+        store: Arc<PeerStore>,
+        allow_unknown: bool,
+        frames: &[ProtoEvent],
+    ) -> ReadLoopOutcome {
+        let server = server_config(&test_cert(), verifier(store.clone(), allow_unknown));
+        let client = client_config(client_cert);
+        let (server_tls, client_tls) = handshake(server, client).await;
+        let client_tls = client_tls.expect("client handshake");
+        let server_tls = server_tls.expect("server handshake");
+
+        let fp = crypto::certificate_fingerprint(&client_cert.to_vec());
+        let (listen_tx, mut listen_rx) = channel();
+        let sessions = ListenerSessions::default();
+        let addr: SocketAddr = "192.168.1.50:40000".parse().expect("socket addr");
+        let session = sessions.allocate(addr);
+        let conns: Rc<AsyncMutex<HashMap<SocketAddr, AcceptedConnection>>> =
+            Rc::new(AsyncMutex::new(HashMap::new()));
+        let (write_tx, write_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        conns.lock().await.insert(
+            addr,
+            AcceptedConnection {
+                session,
+                tx: write_tx,
+            },
+        );
+
+        let (read_half, _write_half) = tokio::io::split(server_tls);
+        let authorized = store;
+        let frames = frames.to_vec();
+        let client_task = async move {
+            let mut c = client_tls;
+            for f in &frames {
+                let bytes = encode_frame(f).expect("encode frame");
+                c.write_all(&bytes).await.expect("write frame");
+            }
+            drop(c); // closing the TLS stream ends `read_loop`
+        };
+        let loop_task = read_loop(
+            read_half,
+            addr,
+            session,
+            listen_tx,
+            sessions,
+            conns.clone(),
+            fp,
+            authorized,
+        );
+        tokio::time::timeout(Duration::from_secs(10), async {
+            futures::future::join(client_task, loop_task).await;
+        })
+        .await
+        .expect("read_loop did not finish");
+
+        let mut events = Vec::new();
+        while let Some(ev) = listen_rx.next().now_or_never().flatten() {
+            events.push(ev);
+        }
+        ReadLoopOutcome {
+            events,
+            conns,
+            write_rx,
+            addr,
+        }
+    }
+
+    /// Finding 2: while an invite window is open (`allow_unknown`), an
+    /// unauthorized fingerprint may still pair, but must not be able to
+    /// inject application frames — notably a Clipboard frame — into the
+    /// service.
+    #[tokio::test]
+    async fn unauthorized_peer_cannot_inject_frames_while_pairing_is_open() {
+        let (_dir, store) = empty_store();
+        let intruder = test_cert();
+        let intruder_fp = crypto::certificate_fingerprint(&intruder);
+        let frames = vec![
+            ProtoEvent::hello(*b"deadbeef"),
+            ProtoEvent::Clipboard {
+                from_fingerprint: intruder_fp.clone(),
+                content: "pwned".to_owned(),
+            },
+            ProtoEvent::PairRequest {
+                token: [7u8; 32],
+                connect_addr: "192.168.1.99:4252".to_owned(),
+            },
+        ];
+        let out = run_read_loop(&intruder, store, true, &frames).await;
+        assert!(
+            !out.events
+                .iter()
+                .any(|e| matches!(e, ListenEvent::Msg { .. })),
+            "an unauthorized fingerprint must not produce ListenEvent::Msg"
+        );
+        assert!(
+            out.events.iter().any(|e| matches!(
+                e,
+                ListenEvent::Pairing {
+                    fingerprint,
+                    event: ProtoEvent::PairRequest { .. },
+                    ..
+                } if *fingerprint == intruder_fp
+            )),
+            "PairRequest from an unknown peer must still be forwarded for pairing"
+        );
+    }
+
+    /// Finding 2, control: behaviour for known (authorized) peers must
+    /// not change — Hello and Clipboard frames are forwarded.
+    #[tokio::test]
+    async fn authorized_peer_clipboard_frame_is_forwarded() {
+        let (_dir, store) = empty_store();
+        let peer = test_cert();
+        let fp = authorize(&store, &peer);
+        let frames = vec![
+            ProtoEvent::hello(*b"deadbeef"),
+            ProtoEvent::Clipboard {
+                from_fingerprint: fp,
+                content: "hello".to_owned(),
+            },
+        ];
+        let out = run_read_loop(&peer, store, false, &frames).await;
+        let msgs: Vec<&ListenEvent> = out
+            .events
+            .iter()
+            .filter(|e| matches!(e, ListenEvent::Msg { .. }))
+            .collect();
+        assert_eq!(msgs.len(), 2, "Hello and Clipboard must both be forwarded");
+        assert!(matches!(
+            msgs[0],
+            ListenEvent::Msg {
+                event: ProtoEvent::Hello { .. },
+                ..
+            }
+        ));
+        assert!(matches!(
+            msgs[1],
+            ListenEvent::Msg {
+                event: ProtoEvent::Clipboard { content, .. },
+                ..
+            } if content == "hello"
+        ));
+    }
+
+    /// Finding 3: when `read_loop` exits, the `conns` entry for the
+    /// current session must be removed and the writer's sender dropped,
+    /// so the writer task ends and the TLS socket can close instead of
+    /// leaking in CLOSE-WAIT.
+    #[tokio::test]
+    async fn read_loop_exit_removes_connection_entry_and_drops_sender() {
+        let (_dir, store) = empty_store();
+        let peer = test_cert();
+        authorize(&store, &peer);
+        let mut out = run_read_loop(&peer, store, false, &[]).await;
+        assert!(
+            out.conns.lock().await.get(&out.addr).is_none(),
+            "the conns entry must be removed when read_loop exits"
+        );
+        assert!(
+            matches!(
+                out.write_rx.try_recv(),
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
+            ),
+            "the map-held writer sender must be dropped so the writer task ends"
+        );
+    }
+
+    /// Finding 3: a stale session's cleanup must not evict a newer
+    /// connection that took over the same address.
+    #[tokio::test]
+    async fn stale_read_loop_exit_keeps_the_newer_connection() {
+        let (_dir, store) = empty_store();
+        let peer = test_cert();
+        authorize(&store, &peer);
+        let server = server_config(&test_cert(), verifier(store.clone(), false));
+        let client = client_config(&peer);
+        let (server_tls, client_tls) = handshake(server, client).await;
+        let client_tls = client_tls.expect("client handshake");
+        let server_tls = server_tls.expect("server handshake");
+
+        let (listen_tx, _listen_rx) = channel();
+        let sessions = ListenerSessions::default();
+        let addr: SocketAddr = "192.168.1.50:40001".parse().expect("socket addr");
+        let stale = sessions.allocate(addr);
+        let conns: Rc<AsyncMutex<HashMap<SocketAddr, AcceptedConnection>>> =
+            Rc::new(AsyncMutex::new(HashMap::new()));
+        let (tx1, _rx1) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        conns.lock().await.insert(
+            addr,
+            AcceptedConnection {
+                session: stale,
+                tx: tx1,
+            },
+        );
+        // A newer connection from the same address takes the entry over.
+        let fresh = sessions.allocate(addr);
+        let (tx2, mut rx2) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        conns.lock().await.insert(
+            addr,
+            AcceptedConnection {
+                session: fresh,
+                tx: tx2,
+            },
+        );
+
+        let (read_half, _write_half) = tokio::io::split(server_tls);
+        let fp = crypto::certificate_fingerprint(&peer.to_vec());
+        let authorized = store;
+        let client_task = async move {
+            let mut c = client_tls;
+            let bytes = encode_frame(&ProtoEvent::Ping).expect("encode frame");
+            c.write_all(&bytes).await.expect("write frame");
+            drop(c);
+        };
+        let loop_task = read_loop(
+            read_half,
+            addr,
+            stale,
+            listen_tx,
+            sessions,
+            conns.clone(),
+            fp,
+            authorized,
+        );
+        tokio::time::timeout(Duration::from_secs(10), async {
+            futures::future::join(client_task, loop_task).await;
+        })
+        .await
+        .expect("read_loop did not finish");
+
+        let map = conns.lock().await;
+        let entry = map
+            .get(&addr)
+            .expect("the newer connection's entry must survive the stale cleanup");
+        assert_eq!(
+            entry.session, fresh,
+            "the newer session must not be evicted"
+        );
+        drop(map);
+        assert!(
+            matches!(
+                rx2.try_recv(),
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+            ),
+            "the newer connection's writer sender must stay alive"
+        );
     }
 }
